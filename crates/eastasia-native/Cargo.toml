@@ -1,0 +1,19 @@
+[package]
+name = "eastasia-native"
+description = "Command-line Eastasia VM for macOS (a fork of eurasia-native)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "eastasia"
+path = "src/main.rs"
+
+[dependencies]
+eastasia-core.workspace = true
+eurasia-core.workspace = true
+eurasia-snapshot.workspace = true
+
+[lints]
+workspace = true

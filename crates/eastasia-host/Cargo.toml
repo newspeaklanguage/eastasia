@@ -1,0 +1,13 @@
+[package]
+name = "eastasia-host"
+description = "The host interface of the Eastasia VM (a fork of eurasia-host)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+eastasia-core.workspace = true
+
+[lints]
+workspace = true

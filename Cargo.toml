@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/eastasia-core",
+    "crates/eastasia-host",
+    "crates/eastasia-native",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+rust-version = "1.100"
+
+# Eastasia shares Eurasia's snapshot reader and writer, so that the two VMs
+# agree on the format by construction (EASTASIA_DESIGN_2026-11-23.md, section
+# 12). For now they come from the worktree holding Eurasia's contract
+# revision (branch contract-v9), which Eurasia's main branch does not have
+# yet; when it is merged, point these at ../eurasia, or move these crates
+# into its workspace.
+[workspace.dependencies]
+eastasia-core = { path = "crates/eastasia-core" }
+eurasia-core = { path = "../eurasia-contract/crates/eurasia-core" }
+eurasia-snapshot = { path = "../eurasia-contract/crates/eurasia-snapshot" }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+# As Eurasia's, so that the two VMs are compared like for like.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

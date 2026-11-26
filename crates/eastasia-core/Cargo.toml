@@ -1,0 +1,19 @@
+[package]
+name = "eastasia-core"
+description = "Eastasia VM core: values, the object model, lineages and images."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cranelift-codegen = "0.138.0"
+cranelift-frontend = "0.138.0"
+cranelift-native = "0.138.0"
+eurasia-core.workspace = true
+eurasia-snapshot.workspace = true
+libc = "0.2.191"
+libm = "0.2.16"
+
+[lints]
+workspace = true

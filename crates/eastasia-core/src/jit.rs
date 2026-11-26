@@ -1,0 +1,3159 @@
+// Copyright (c) 2026-2027, Gilad Bracha. All rights reserved. Use of this source
+// code is governed by a BSD-style license that can be found in the LICENSE file.
+
+//! The compiler, first cut (design, section 7): V5 bytecode to machine code
+//! through Cranelift, **over the interpreter's frames**.
+//!
+//! A compiled method runs on the VM's operand stack and in the frame the
+//! interpreter pushed for it, with the interpreter's layout. So wherever it
+//! calls out, the machine state is the interpreter's: a collection, a
+//! checkpoint, a population query, the debugger and a replay see what they
+//! would see without the compiler, and leaving compiled code (an uncommon
+//! case, a safepoint that is due, a change to the program) is a return to
+//! the interpreter's loop, which carries on at the frame's instruction.
+//!
+//! What is compiled in line: pushes, pops, stores to locals, literals,
+//! branches on booleans, SmallInteger `+ - < > <= >= =` guarded by tag
+//! and overflow tests, and, where a send site has seen one lineage, the
+//! accessor it ran (the slot is read or written) or the ordinary method it
+//! ran: the code pushes the method's frame, exactly the interpreter's, and
+//! calls the method's code, which pops the frame when it returns
+//! ([`RETURNED`]). Everything else (other sends, closures, arrays) calls
+//! [`Step`], the runtime's one helper, which runs that instruction as the
+//! interpreter would and then runs compiled callees natively. The helper
+//! answers whether the compiled code may go on at the instruction it
+//! expects; if not, the code returns to its caller at once and touches
+//! nothing more, and so does its caller.
+//!
+//! While compiled code runs, [`Regs`] says which frame is on top; the
+//! helper takes the VM's frame count from it, and the stack's length from
+//! its arguments.
+//!
+//! Every reachable instruction is an entry, so the interpreter's loop can
+//! enter a compiled method wherever the top frame is: after a callee
+//! returns, in the middle of a loop that became hot, after a safepoint.
+//!
+//! Nothing compiled refers to the heap: literals are read through the
+//! frame, and nil, true and false through [`Regs`], which the runtime
+//! refreshes after anything that can move objects.
+
+use std::rc::Rc;
+
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types::I64;
+use cranelift_codegen::ir::{self, AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::{Context, ir::Function};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
+use eurasia_core::bytecode::{instruction_length, op};
+
+/// What compiled code reads from the VM, at a fixed address for the VM's
+/// life. The runtime fills it before compiled code runs and after every
+/// call out ([`crate::interpreter::Vm`]'s `jit_publish`).
+#[repr(C)]
+pub struct Regs {
+    /// The operand stack's first word.
+    pub stack: *mut u64,
+    /// The top frame.
+    pub frame: *mut u8,
+    /// nil, true and false.
+    pub nil: u64,
+    /// See `nil`.
+    pub truth: u64,
+    /// See `nil`.
+    pub falsity: u64,
+    /// The VM, for the helper.
+    pub vm: *mut u8,
+    /// The end of the operand stack's memory.
+    pub stack_limit: *mut u64,
+    /// Where no further frame may start: the end of the frames' memory, or
+    /// the deepest frame stack the VM allows.
+    pub frames_limit: *mut u8,
+    /// The compiled methods, by the index of their code ([`Target`]).
+    pub targets: *mut Target,
+    /// The VM's next frame serial number.
+    pub serial: *mut u64,
+    /// How many more compiled activations may nest on the machine's stack.
+    pub room: u64,
+    /// After a return in line: the operand stack's length.
+    pub sp: u64,
+    /// Where compiled code allocates: the address of the next young
+    /// object, and the end of the room for them. Both 0 when there is
+    /// none.
+    pub alloc: *mut u64,
+    /// See `alloc`.
+    pub alloc_limit: *mut u64,
+    /// How many objects compiled code may still allocate before something
+    /// falls due at the allocation clock (a collection, a checkpoint).
+    pub allowance: u64,
+    /// The first header word of a fresh activation, closure and Array; 0
+    /// while one cannot be made in line.
+    pub activation_header: u64,
+    /// See `activation_header`.
+    pub closure_header: u64,
+    /// See `activation_header`.
+    pub array_header: u64,
+    /// The Array class.
+    pub array_class: u64,
+    /// The classes whose instances `basicNew` makes in line ([`New`]),
+    /// [`NEWS`] of them, found by [`news_index`].
+    pub news: *const New,
+    /// The first frame.
+    pub frames: *mut u8,
+    /// The methods a non-local return does not pass in line: that of
+    /// `ensure:`, and the two it cannot pass at all (nil where there is
+    /// none).
+    pub ensure: u64,
+    /// See `ensure`.
+    pub simulation_root: u64,
+    /// See `ensure`.
+    pub callback_dispatch: u64,
+    /// The class table: the class of id `k` is word `k - 1`.
+    pub classes: *const u64,
+    /// What megamorphic sites have run ([`Mega`]), [`MEGAS`] entries,
+    /// found by [`mega_index`].
+    pub megas: *const Mega,
+}
+
+/// What a megamorphic send site ran for receivers of one lineage, in the
+/// table compiled code looks it up in. Nothing in it is a reference.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Mega {
+    /// The site's number, shifted left 32, and the lineage; 0 for none.
+    pub key: u64,
+    /// What the send does: [`MEGA_CALL`], [`MEGA_GET`] or [`MEGA_SET`];
+    /// above its low byte, the method's locals.
+    pub kind: u64,
+    /// The index of the method's code, or the accessor's slot.
+    pub a: u64,
+    /// 0 for a send that runs with the receiver. For one that runs with
+    /// the object enclosing it one level out ([`Path`]): [`MEGA_OUT`],
+    /// the hops shifted left 32, and that object's lineage.
+    pub path: u64,
+}
+
+impl Mega {
+    /// No entry.
+    pub const NONE: Mega = Mega {
+        key: 0,
+        kind: 0,
+        a: 0,
+        path: 0,
+    };
+}
+
+/// The size of the table of [`Mega`]s, a power of two.
+pub const MEGAS: usize = 8192;
+/// An ordinary method: its frame is pushed and its code called.
+pub const MEGA_CALL: u64 = 1;
+/// A getter.
+pub const MEGA_GET: u64 = 2;
+/// A setter.
+pub const MEGA_SET: u64 = 3;
+/// See [`Mega::path`].
+pub const MEGA_OUT: u64 = 1 << 63;
+
+/// What spreads the sites over the table.
+const fn mega_spread(site: u32) -> u32 {
+    site.wrapping_mul(0x9E37_79B1)
+}
+
+/// Where the table of [`Mega`]s has the entry of a site and a lineage.
+pub const fn mega_index(site: u32, lineage: u32) -> usize {
+    lineage.wrapping_add(mega_spread(site)) as usize & (MEGAS - 1)
+}
+
+/// The key of that entry.
+pub const fn mega_key(site: u32, lineage: u32) -> u64 {
+    (site as u64) << 32 | lineage as u64
+}
+
+/// A class of which `basicNew` makes a plain object, in the table compiled
+/// code looks it up in.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct New {
+    /// The class; 0 for none.
+    pub class: u64,
+    /// The first header word of a fresh instance.
+    pub header: u64,
+    /// Its slots.
+    pub slots: u64,
+}
+
+impl New {
+    /// No class.
+    pub const NONE: New = New {
+        class: 0,
+        header: 0,
+        slots: 0,
+    };
+}
+
+/// The size of the table of [`New`]s.
+pub const NEWS: usize = 256;
+
+/// The most slots of a class in the table.
+pub const MAX_NEW_SLOTS: usize = 64;
+
+/// The most elements of an Array that `new:` makes in line.
+pub const MAX_NEW_ELEMENTS: i64 = 1024;
+
+/// Where the class with reference bits `class` is in the table.
+pub fn news_index(class: u64) -> usize {
+    (class >> 4) as usize % NEWS
+}
+
+/// What a send in line needs of the method it runs, kept by the runtime
+/// for each compiled method: `code` is 0 while there is none.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    /// The method's compiled code ([`Entry`]), or 0.
+    pub code: usize,
+    /// The method, its literals and its mixin, for the frame.
+    pub method: u64,
+    /// See `method`.
+    pub literals: u64,
+    /// See `method`.
+    pub mixin: u64,
+    /// The stack the method needs above its first local, in words.
+    pub need: u64,
+}
+
+impl Target {
+    /// No compiled code.
+    pub const NONE: Target = Target {
+        code: 0,
+        method: 0,
+        literals: 0,
+        mixin: 0,
+        need: 0,
+    };
+}
+
+/// What a compiled function answers when asked to start at an instruction
+/// that is not one of its entries: it did nothing.
+pub const NO_SUCH_ENTRY: u64 = 3;
+
+/// What a compiled function answers when its frame returned in line: the
+/// frame is popped, its result is where its receiver was, and [`Regs`]'s
+/// `frame` and `sp` say so. Any other answer: the VM's own state is right.
+pub const RETURNED: u64 = 2;
+
+/// What compiled code answers after a non-local return in line: the
+/// frames down to the home method's are popped and the result is where
+/// that method's receiver was, as after [`RETURNED`], but the frames
+/// popped are several. Compiled code whose frame is gone passes it on.
+pub const UNWOUND: u64 = 4;
+
+const REGS_STACK: i32 = 0;
+const REGS_FRAME: i32 = 8;
+const REGS_NIL: i32 = 16;
+const REGS_TRUE: i32 = 24;
+const REGS_FALSE: i32 = 32;
+const REGS_STACK_LIMIT: i32 = 48;
+const REGS_FRAMES_LIMIT: i32 = 56;
+const REGS_TARGETS: i32 = 64;
+const REGS_SERIAL: i32 = 72;
+const REGS_ROOM: i32 = 80;
+const REGS_SP: i32 = 88;
+const REGS_ALLOC: i32 = 96;
+const REGS_ALLOC_LIMIT: i32 = 104;
+const REGS_ALLOWANCE: i32 = 112;
+const REGS_ACTIVATION_HEADER: i32 = 120;
+const REGS_CLOSURE_HEADER: i32 = 128;
+const REGS_ARRAY_HEADER: i32 = 136;
+const REGS_ARRAY_CLASS: i32 = 144;
+const REGS_NEWS: i32 = 152;
+const REGS_FRAMES: i32 = 160;
+const REGS_ENSURE: i32 = 168;
+const REGS_SIMULATION_ROOT: i32 = 176;
+const REGS_CALLBACK_DISPATCH: i32 = 184;
+const REGS_CLASSES: i32 = 192;
+const REGS_MEGAS: i32 = 200;
+const MEGA_SIZE_SHIFT: i64 = 5;
+const MEGA_KEY: i32 = 0;
+const MEGA_KIND: i32 = 8;
+const MEGA_A: i32 = 16;
+const MEGA_PATH: i32 = 24;
+const NEW_SIZE: i64 = 24;
+const NEW_CLASS: i32 = 0;
+const NEW_HEADER: i32 = 8;
+const NEW_SLOTS: i32 = 16;
+
+const TARGET_SIZE: i64 = 40;
+const TARGET_CODE: i64 = 0;
+const TARGET_METHOD: i64 = 8;
+const TARGET_LITERALS: i64 = 16;
+const TARGET_MIXIN: i64 = 24;
+const TARGET_NEED: i64 = 32;
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(offset_of!(Regs, stack) == REGS_STACK as usize);
+    assert!(offset_of!(Regs, frame) == REGS_FRAME as usize);
+    assert!(offset_of!(Regs, nil) == REGS_NIL as usize);
+    assert!(offset_of!(Regs, truth) == REGS_TRUE as usize);
+    assert!(offset_of!(Regs, falsity) == REGS_FALSE as usize);
+    assert!(offset_of!(Regs, stack_limit) == REGS_STACK_LIMIT as usize);
+    assert!(offset_of!(Regs, frames_limit) == REGS_FRAMES_LIMIT as usize);
+    assert!(offset_of!(Regs, targets) == REGS_TARGETS as usize);
+    assert!(offset_of!(Regs, serial) == REGS_SERIAL as usize);
+    assert!(offset_of!(Regs, room) == REGS_ROOM as usize);
+    assert!(offset_of!(Regs, sp) == REGS_SP as usize);
+    assert!(offset_of!(Regs, alloc) == REGS_ALLOC as usize);
+    assert!(offset_of!(Regs, alloc_limit) == REGS_ALLOC_LIMIT as usize);
+    assert!(offset_of!(Regs, allowance) == REGS_ALLOWANCE as usize);
+    assert!(offset_of!(Regs, activation_header) == REGS_ACTIVATION_HEADER as usize);
+    assert!(offset_of!(Regs, closure_header) == REGS_CLOSURE_HEADER as usize);
+    assert!(offset_of!(Regs, array_header) == REGS_ARRAY_HEADER as usize);
+    assert!(offset_of!(Regs, array_class) == REGS_ARRAY_CLASS as usize);
+    assert!(offset_of!(Regs, news) == REGS_NEWS as usize);
+    assert!(offset_of!(Regs, frames) == REGS_FRAMES as usize);
+    assert!(offset_of!(Regs, ensure) == REGS_ENSURE as usize);
+    assert!(offset_of!(Regs, simulation_root) == REGS_SIMULATION_ROOT as usize);
+    assert!(offset_of!(Regs, callback_dispatch) == REGS_CALLBACK_DISPATCH as usize);
+    assert!(offset_of!(Regs, classes) == REGS_CLASSES as usize);
+    assert!(offset_of!(Regs, megas) == REGS_MEGAS as usize);
+    assert!(size_of::<Mega>() == 1 << MEGA_SIZE_SHIFT);
+    assert!(offset_of!(Mega, key) == MEGA_KEY as usize);
+    assert!(offset_of!(Mega, kind) == MEGA_KIND as usize);
+    assert!(offset_of!(Mega, a) == MEGA_A as usize);
+    assert!(offset_of!(Mega, path) == MEGA_PATH as usize);
+    assert!(size_of::<New>() == NEW_SIZE as usize);
+    assert!(offset_of!(New, class) == NEW_CLASS as usize);
+    assert!(offset_of!(New, header) == NEW_HEADER as usize);
+    assert!(offset_of!(New, slots) == NEW_SLOTS as usize);
+    assert!(NEWS.is_power_of_two());
+    assert!(size_of::<Target>() == TARGET_SIZE as usize);
+    assert!(offset_of!(Target, code) == TARGET_CODE as usize);
+    assert!(offset_of!(Target, method) == TARGET_METHOD as usize);
+    assert!(offset_of!(Target, literals) == TARGET_LITERALS as usize);
+    assert!(offset_of!(Target, mixin) == TARGET_MIXIN as usize);
+    assert!(offset_of!(Target, need) == TARGET_NEED as usize);
+};
+
+/// The most locals a method may have for a send to it to be in line (they
+/// are filled with nil one by one).
+pub const MAX_INLINE_LOCALS: usize = 16;
+
+/// The helper compiled code calls: `(regs, ip, depth, next) -> status`.
+/// It sets the top frame's instruction to `ip` and the stack's length to
+/// the frame's locals plus `depth`, runs that instruction as the
+/// interpreter would, runs what it called while that is compiled, and
+/// answers 0 if the frame is on top again at instruction `next` with
+/// nothing pending; anything else means: return.
+pub type Step = extern "C" fn(*mut Regs, u64, u64, u64) -> u64;
+
+/// What compiled code calls when code it called did not return in line:
+/// `(regs, its frame's serial number, the instruction after the send, the
+/// operands there, the code's epoch) -> status`, 0 if it may go on there
+/// all the same (a non-local return came down to this frame, say).
+pub type Resume = extern "C" fn(*mut Regs, u64, u64, u64, u64) -> u64;
+
+/// What compiled code calls when `basicNew` meets a class that is not in
+/// the table of [`New`]s: `(regs, the class)`. The runtime enters the
+/// class if its instances can be made in line; it changes nothing else,
+/// and the send then goes to the helper as usual.
+pub type Learn = extern "C" fn(*mut Regs, u64) -> u64;
+
+/// A compiled function: `(regs, entry instruction)`.
+pub type Entry = extern "C" fn(*mut Regs, u64) -> u64;
+
+/// Where a frame's fields are, for compiled code.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameLayout {
+    /// Offset of the receiver.
+    pub receiver: i32,
+    /// Offset of the literals.
+    pub literals: i32,
+    /// Offset of the mixin.
+    pub mixin: i32,
+    /// Offset of the index of the message receiver.
+    pub bp: i32,
+    /// Offset of the argument count.
+    pub arg_count: i32,
+    /// Offset of the index of the first local.
+    pub lp: i32,
+    /// Offsets of the rest, for a send or a return in line.
+    pub serial: i32,
+    /// See `serial`.
+    pub method: i32,
+    /// See `serial`.
+    pub activation: i32,
+    /// See `serial`.
+    pub closure: i32,
+    /// See `serial`.
+    pub code: i32,
+    /// See `serial`.
+    pub site_code: i32,
+    /// See `serial`.
+    pub ip: i32,
+    /// A frame's size.
+    pub size: i32,
+}
+
+/// What a send does for receivers of one lineage, in line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// A getter: the slot is read.
+    Get(usize),
+    /// A setter: the slot is written.
+    Set(usize),
+    /// A method that answers its receiver.
+    Itself,
+    /// An ordinary method: its frame is pushed and its code called.
+    Call {
+        /// The index of the method's code.
+        code: usize,
+        /// The method's locals.
+        locals: usize,
+    },
+    /// The natives `at:`, `at:put:` and `size` of an Array.
+    At,
+    /// See `At`.
+    AtPut,
+    /// See `At`.
+    Size,
+    /// The native `==`.
+    Identical,
+    /// The natives `value`, `value:` and so on of a closure: its frame is
+    /// pushed and the code of its method called at the closure's body.
+    Value,
+    /// The natives `bitAnd:`, `bitOr:` and `bitXor:` of a SmallInteger
+    /// with another.
+    BitAnd,
+    /// See `BitAnd`.
+    BitOr,
+    /// See `BitAnd`.
+    BitXor,
+    /// The native `basicNew` of a class in the table of [`New`]s.
+    New,
+    /// The native `new:` of the Array class.
+    NewArray,
+    /// The natives `quo:` and `rem:` of a SmallInteger with another:
+    /// division that rounds toward zero, and what it leaves.
+    Quo,
+    /// See `Quo`.
+    Rem,
+    /// A comparison native of a Float with another.
+    Compare(Comparison),
+}
+
+/// The comparisons of [`Action::Compare`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Comparison {
+    /// `<`.
+    Less,
+    /// `>`.
+    Greater,
+    /// `<=`.
+    LessEqual,
+    /// `>=`.
+    GreaterEqual,
+    /// `=`.
+    Equal,
+}
+
+/// The way from a frame's receiver to the enclosing object a send runs
+/// with: `n` levels out. At each level, from the class of the object so
+/// far, `hops` superclasses up, the class's enclosing object is the next
+/// object, which must have the lineage given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Path {
+    /// The levels.
+    pub n: usize,
+    /// See [`Path`].
+    pub hops: [u8; 4],
+    /// See [`Path`].
+    pub lineages: [u32; 4],
+}
+
+/// One lineage a send site has seen, and what the send does for it.
+#[derive(Clone, Copy, Debug)]
+pub struct Case {
+    /// The receiver's lineage; [`SMALL`] for a SmallInteger.
+    pub lineage: u32,
+    /// For a send that runs with an object enclosing the frame's
+    /// receiver: the way there.
+    pub path: Option<Path>,
+    /// What the send does.
+    pub action: Action,
+}
+
+/// The lineage of a [`Case`] for SmallIntegers (no object has it).
+pub const SMALL: u32 = 0;
+
+/// A send site compiled from its feedback: the code tests the receiver's
+/// lineage against each case and does what the case says; any other
+/// receiver, and anything a case does not cover, is the helper's.
+#[derive(Clone, Debug)]
+pub struct Site {
+    /// The instruction.
+    pub ip: usize,
+    /// The send's arguments.
+    pub args: usize,
+    /// Whether the receiver is on the stack; else it is the frame's.
+    pub ordinary: bool,
+    /// The cases.
+    pub cases: Vec<Case>,
+    /// For a site that has seen more lineages than it has cases: its
+    /// number in the table of [`Mega`]s, where the code looks up a
+    /// receiver no case is for. Else 0.
+    pub mega: u32,
+}
+
+/// What compiled code knows of objects in memory, from a reference.
+#[derive(Clone, Copy, Debug)]
+pub struct ObjectLayout {
+    /// Offset of the first header word.
+    pub header: i32,
+    /// Offset of the second, whose low 32 bits are the size.
+    pub size: i32,
+    /// Offset of a regular object's first slot.
+    pub slots: i32,
+    /// In the first header word: the bits that are zero for a regular
+    /// object that may be written, the bits that are zero for a regular
+    /// object, and where the lineage is.
+    pub writable_mask: u64,
+    /// See `writable_mask`.
+    pub regular_mask: u64,
+    /// See `writable_mask`.
+    pub lineage_shift: u32,
+    /// The write barrier: an object at address `o` is in the chunk
+    /// `o & !(chunk - 1)`, whose card bytes start `cards` bytes in, one
+    /// for each `1 << card_shift` bytes.
+    pub chunk: u64,
+    /// See `chunk`.
+    pub cards: i64,
+    /// See `chunk`.
+    pub card_shift: u32,
+    /// In the first header word: the bits whose value is `array` for an
+    /// Array that may be written, and those whose value is `array` for an
+    /// Array. Its elements are where a regular object's slots are, and
+    /// its size is their number.
+    pub array_writable_mask: u64,
+    /// See `array_writable_mask`.
+    pub array_mask: u64,
+    /// See `array_writable_mask`.
+    pub array: u64,
+    /// The low bits of the first header word that say what an object is,
+    /// and their values for a closure, an activation and a method.
+    pub code_mask: u64,
+    /// See `code_mask`.
+    pub closure: u64,
+    /// See `code_mask`.
+    pub activation: u64,
+    /// See `code_mask`.
+    pub method: u64,
+    /// See `code_mask`: a Float, whose value is where slots start.
+    pub float: u64,
+    /// See `code_mask`: a ByteArray and a String, whose bytes are where
+    /// slots start and whose size is their number. With an Array's, the
+    /// three values are consecutive.
+    pub bytes: u64,
+    /// See `bytes`.
+    pub string: u64,
+    /// The words of a closure, counted from where slots start: the
+    /// activation that made it, where its body starts and how many
+    /// arguments it takes (SmallIntegers), and the first value it copied.
+    pub closure_defining: usize,
+    /// See `closure_defining`.
+    pub closure_initial_ip: usize,
+    /// See `closure_defining`.
+    pub closure_num_args: usize,
+    /// See `closure_defining`.
+    pub closure_copied: usize,
+    /// The words of an activation: its frame's serial number (a
+    /// SmallInteger, -1 once the frame is gone), its method and receiver.
+    pub activation_frame: usize,
+    /// See `activation_frame`.
+    pub activation_method: usize,
+    /// See `activation_frame`.
+    pub activation_receiver: usize,
+    /// The closure whose body the frame runs, or nil.
+    pub activation_closure: usize,
+    /// An activation's words.
+    pub activation_words: usize,
+    /// The word of a method that is the index of its code (a
+    /// SmallInteger).
+    pub method_code: usize,
+    /// In a method's first header word: the bit that marks a method no
+    /// non-local return passes.
+    pub simulation_root: u64,
+    /// In the first header word, where an object's class id is, and the
+    /// bits of an id once it is shifted down.
+    pub class_shift: u32,
+    /// See `class_shift`.
+    pub id_mask: u64,
+    /// The words of a class that are its superclass and its enclosing
+    /// object.
+    pub behavior_superclass: usize,
+    /// See `behavior_superclass`.
+    pub behavior_enclosing: usize,
+}
+
+/// What the compiler needs to know of a method besides its bytecode.
+pub struct Unit<'a> {
+    /// The bytecode.
+    pub bytes: &'a [u8],
+    /// The method's locals: the operand depth at instruction 0.
+    pub local_count: usize,
+    /// How many literals it has.
+    pub literal_count: usize,
+    /// The arity of each common send, or `None` where the table has none.
+    pub common_arity: [Option<usize>; 32],
+    /// Whether common send `k` (0 to 13) on two SmallIntegers may be
+    /// computed in line: SmallInteger's method for it is the native.
+    pub small_fast: [bool; 14],
+    /// From a literal array's reference to its first element.
+    pub literal_base: i64,
+    /// The frame's layout.
+    pub frame: FrameLayout,
+    /// The helper.
+    pub step: Step,
+    /// See [`Resume`].
+    pub resume: Resume,
+    /// See [`Learn`].
+    pub learn: Learn,
+    /// What the runtime calls this generation of compiled code.
+    pub epoch: u64,
+    /// The send sites compiled from feedback, by instruction.
+    pub sites: &'a [Site],
+    /// Objects in memory.
+    pub object: ObjectLayout,
+}
+
+/// A compiled method.
+pub struct Compiled {
+    /// Its code.
+    pub entry: Entry,
+    /// For each instruction index, the operand depth there if it is an
+    /// entry, else [`NO_ENTRY`].
+    pub depth: Rc<[u16]>,
+    /// The greatest operand depth, for the stack's capacity.
+    pub max_depth: usize,
+    /// The code's size in bytes.
+    pub size: usize,
+}
+
+/// Not an entry.
+pub const NO_ENTRY: u16 = u16::MAX;
+
+/// How an instruction leaves.
+enum Flow {
+    /// To the next instruction.
+    Next,
+    /// To `target`.
+    Jump(usize),
+    /// To `target` or the next instruction.
+    Branch(usize),
+    /// Nowhere in this frame that the compiler follows.
+    Leave,
+    /// A closure: its body starts at the next instruction with `copied`
+    /// operands, and the frame goes on after it.
+    Closure { copied: usize, after: usize },
+}
+
+/// An instruction's effect on the operand depth, and where it goes.
+fn effect(u: &Unit, ip: usize) -> Option<(usize, usize, Flow)> {
+    let b = u.bytes;
+    let opcode = b[ip];
+    let len = instruction_length(opcode);
+    if ip + len > b.len() {
+        return None;
+    }
+    let next = ip + len;
+    let b1 = if len > 1 { b[ip + 1] as usize } else { 0 };
+    let b2 = if len > 2 { b[ip + 2] as usize } else { 0 };
+    let wide = b1 | (b2 << 8);
+    Some(match opcode {
+        0..=15 => (0, 0, Flow::Jump(next.checked_sub((opcode & 15) as usize)?)),
+        16..=31 => (0, 0, Flow::Jump(next + (opcode & 15) as usize)),
+        32..=63 => (1, 0, Flow::Branch(next + (opcode & 15) as usize)),
+        64..=79 => (((opcode >> 3) & 1) as usize + 1, 1, Flow::Next),
+        80..=111 => (((opcode >> 3) & 1) as usize, 1, Flow::Next),
+        112..=127 | 144..=156 | 160..=163 => (0, 1, Flow::Next),
+        op::DUP => (1, 2, Flow::Next),
+        128..=135 | op::POP => (1, 0, Flow::Next),
+        136..=143 => (1, 1, Flow::Next),
+        op::RETURN_NIL..=op::RETURN_SELF | 171..=174 => (0, 0, Flow::Leave),
+        op::RETURN_TOP | 175 => (1, 0, Flow::Leave),
+        176..=207 => (u.common_arity[(opcode - 176) as usize]? + 1, 1, Flow::Next),
+        op::PUSH_NEW_ARRAY => (0, 1, Flow::Next),
+        op::PUSH_NEW_ARRAY_WITH_ELEMENTS => (b1, 1, Flow::Next),
+        op::PUSH_PARAMETER | op::PUSH_LOCAL | op::PUSH_ENCLOSING_OBJECT => (0, 1, Flow::Next),
+        op::POP_INTO_LOCAL => (1, 0, Flow::Next),
+        op::STORE_INTO_LOCAL => (1, 1, Flow::Next),
+        op::EVENTUAL_SEND => ((b2 >> 4) + 1, 1, Flow::Next),
+        op::BRANCH_BACK => (0, 0, Flow::Jump(next.checked_sub(wide)?)),
+        op::BRANCH => (0, 0, Flow::Jump(next + wide)),
+        op::BRANCH_IF_TRUE | op::BRANCH_IF_FALSE => (1, 0, Flow::Branch(next + wide)),
+        op::PUSH_INDIRECT_LOCAL => (0, 1, Flow::Next),
+        op::POP_INTO_INDIRECT_LOCAL => (1, 0, Flow::Next),
+        op::STORE_INTO_INDIRECT_LOCAL => (1, 1, Flow::Next),
+        op::PUSH_LITERAL | op::PUSH_INTEGER => (0, 1, Flow::Next),
+        op::ORDINARY_SEND => ((b2 >> 4) + 1, 1, Flow::Next),
+        op::SELF_SEND | op::SUPER_SEND | op::IMPLICIT_RECEIVER_SEND | op::OUTER_SEND => {
+            (b2 >> 4, 1, Flow::Next)
+        }
+        op::PUSH_CLOSURE => {
+            let copied = b1 >> 4;
+            let length = b2 | ((b[ip + 3] as usize) << 8);
+            (
+                copied,
+                1,
+                Flow::Closure {
+                    copied,
+                    after: next + length,
+                },
+            )
+        }
+        _ => return None,
+    })
+}
+
+/// The operand depth before each reachable instruction, or `None` if the
+/// bytecode is not what the compiler takes: an instruction it does not
+/// know, a depth that differs by path or goes below the locals, a jump
+/// into the middle of an instruction or out of the code.
+fn depths(u: &Unit) -> Option<Vec<u16>> {
+    let n = u.bytes.len();
+    let mut depth = vec![NO_ENTRY; n];
+    let mut work = vec![(0usize, u.local_count)];
+    while let Some((mut ip, mut d)) = work.pop() {
+        loop {
+            if ip >= n || d >= NO_ENTRY as usize {
+                return None;
+            }
+            if depth[ip] != NO_ENTRY {
+                if depth[ip] as usize != d {
+                    return None;
+                }
+                break;
+            }
+            depth[ip] = d as u16;
+            let (pops, pushes, flow) = effect(u, ip)?;
+            let after = d.checked_sub(pops)? + pushes;
+            let next = ip + instruction_length(u.bytes[ip]);
+            match flow {
+                Flow::Next => (ip, d) = (next, after),
+                Flow::Jump(target) => (ip, d) = (target, after),
+                Flow::Branch(target) => {
+                    work.push((target, after));
+                    (ip, d) = (next, after);
+                }
+                Flow::Leave => break,
+                Flow::Closure { copied, after: a } => {
+                    work.push((next, copied));
+                    (ip, d) = (a, after);
+                }
+            }
+        }
+    }
+    Some(depth)
+}
+
+/// The compiler and the memory its code lives in.
+pub struct Jit {
+    isa: OwnedTargetIsa,
+    context: Context,
+    builder: FunctionBuilderContext,
+    memory: Memory,
+    /// Methods compiled, and the bytes of their code.
+    pub compiled: usize,
+    /// See `compiled`.
+    pub bytes: usize,
+    /// Methods the compiler declined.
+    pub declined: usize,
+}
+
+impl Jit {
+    /// A compiler for this machine, or `None` if Cranelift has no back end
+    /// for it or the system gives no executable memory.
+    pub fn new() -> Option<Jit> {
+        let mut flags = settings::builder();
+        flags.set("opt_level", "speed").ok()?;
+        flags.set("preserve_frame_pointers", "true").ok()?;
+        let isa = cranelift_native::builder()
+            .ok()?
+            .finish(settings::Flags::new(flags))
+            .ok()?;
+        Some(Jit {
+            isa,
+            context: Context::new(),
+            builder: FunctionBuilderContext::new(),
+            memory: Memory::default(),
+            compiled: 0,
+            bytes: 0,
+            declined: 0,
+        })
+    }
+
+    /// Retires all code compiled so far: nothing will enter it again.
+    pub fn retire(&mut self) {
+        self.memory.retire();
+    }
+
+    /// Unmaps retired code. No compiled code may be running.
+    pub fn release(&mut self) {
+        self.memory.release();
+    }
+
+    /// Compiles a method, or declines.
+    pub fn compile(&mut self, u: &Unit) -> Option<Compiled> {
+        let compiled = self.try_compile(u);
+        match &compiled {
+            Some(c) => {
+                self.compiled += 1;
+                self.bytes += c.size;
+            }
+            None => self.declined += 1,
+        }
+        compiled
+    }
+
+    fn try_compile(&mut self, u: &Unit) -> Option<Compiled> {
+        let depth = depths(u)?;
+        let call_conv = CallConv::triple_default(self.isa.triple());
+        let mut signature = Signature::new(call_conv);
+        signature.params.extend([AbiParam::new(I64); 2]);
+        signature.returns.push(AbiParam::new(I64));
+        let mut function = Function::with_name_signature(UserFuncName::default(), signature);
+        let max_depth = {
+            let b = FunctionBuilder::new(&mut function, &mut self.builder);
+            Emitter::new(b, u, &depth, call_conv).emit(self.isa.frontend_config())?
+        };
+        self.context.clear();
+        self.context.func = function;
+        let code = self
+            .context
+            .compile(&*self.isa, &mut ControlPlane::default())
+            .ok()?;
+        // The code calls through addresses it holds as constants, and its
+        // jump tables are relative: nothing to relocate.
+        if !code.buffer.relocs().is_empty() {
+            return None;
+        }
+        let bytes = code.code_buffer();
+        let size = bytes.len();
+        let address = self.memory.install(bytes)?;
+        // SAFETY: `address` is the start of the function just installed,
+        // whose signature is `Entry`'s.
+        let entry = unsafe { core::mem::transmute::<*const u8, Entry>(address) };
+        Some(Compiled {
+            entry,
+            depth: depth.into(),
+            max_depth,
+            size,
+        })
+    }
+}
+
+struct Emitter<'a, 'u> {
+    b: FunctionBuilder<'a>,
+    u: &'u Unit<'u>,
+    depth: &'u [u16],
+    blocks: Vec<Option<ir::Block>>,
+    regs: ir::Value,
+    /// The address of the frame's first local.
+    base: Variable,
+    /// The address just past the frame's last argument.
+    args: Variable,
+    frame: Variable,
+    arg_count: Variable,
+    leave: ir::Block,
+    step_signature: ir::SigRef,
+    entry_signature: ir::SigRef,
+    resume_signature: ir::SigRef,
+    max_depth: usize,
+}
+
+impl<'a, 'u> Emitter<'a, 'u> {
+    fn new(
+        mut b: FunctionBuilder<'a>,
+        u: &'u Unit<'u>,
+        depth: &'u [u16],
+        call_conv: CallConv,
+    ) -> Emitter<'a, 'u> {
+        let start = b.create_block();
+        b.append_block_params_for_function_params(start);
+        b.switch_to_block(start);
+        b.seal_block(start);
+        let regs = b.block_params(start)[0];
+        let [base, args, frame, arg_count] = [(); 4].map(|()| b.declare_var(I64));
+        let leave = b.create_block();
+        let mut signature = Signature::new(call_conv);
+        signature.params.extend([AbiParam::new(I64); 4]);
+        signature.returns.push(AbiParam::new(I64));
+        let step_signature = b.import_signature(signature);
+        let mut signature = Signature::new(call_conv);
+        signature.params.extend([AbiParam::new(I64); 2]);
+        signature.returns.push(AbiParam::new(I64));
+        let entry_signature = b.import_signature(signature);
+        let mut signature = Signature::new(call_conv);
+        signature.params.extend([AbiParam::new(I64); 5]);
+        signature.returns.push(AbiParam::new(I64));
+        let resume_signature = b.import_signature(signature);
+        let blocks = depth
+            .iter()
+            .map(|&d| (d != NO_ENTRY).then(|| b.create_block()))
+            .collect();
+        Emitter {
+            b,
+            u,
+            depth,
+            blocks,
+            regs,
+            base,
+            args,
+            frame,
+            arg_count,
+            leave,
+            step_signature,
+            entry_signature,
+            resume_signature,
+            max_depth: 0,
+        }
+    }
+
+    fn flags() -> MemFlagsData {
+        MemFlagsData::trusted()
+    }
+
+    /// Reads what the frame's addresses hang from, after anything that can
+    /// move the stack or the frames.
+    fn reload(&mut self) {
+        let f = Self::flags();
+        let stack = self.b.ins().load(I64, f, self.regs, REGS_STACK);
+        let frame = self.b.ins().load(I64, f, self.regs, REGS_FRAME);
+        let lp = self.b.ins().load(I64, f, frame, self.u.frame.lp);
+        let bp = self.b.ins().load(I64, f, frame, self.u.frame.bp);
+        let count = self.b.ins().load(I64, f, frame, self.u.frame.arg_count);
+        let lp8 = self.b.ins().ishl_imm_u(lp, 3);
+        let base = self.b.ins().iadd(stack, lp8);
+        let last = self.b.ins().iadd(bp, count);
+        let last8 = self.b.ins().ishl_imm_u(last, 3);
+        let args = self.b.ins().iadd(stack, last8);
+        let args = self.b.ins().iadd_imm_s(args, 8);
+        self.b.def_var(self.base, base);
+        self.b.def_var(self.args, args);
+        self.b.def_var(self.frame, frame);
+        self.b.def_var(self.arg_count, count);
+    }
+
+    fn slot(&mut self, k: usize) -> (ir::Value, i32) {
+        (self.b.use_var(self.base), (k * 8) as i32)
+    }
+
+    fn load_slot(&mut self, k: usize) -> ir::Value {
+        let (base, offset) = self.slot(k);
+        self.b.ins().load(I64, Self::flags(), base, offset)
+    }
+
+    fn store_slot(&mut self, k: usize, v: ir::Value) {
+        let (base, offset) = self.slot(k);
+        self.b.ins().store(Self::flags(), v, base, offset);
+    }
+
+    fn reg(&mut self, offset: i32) -> ir::Value {
+        self.b.ins().load(I64, Self::flags(), self.regs, offset)
+    }
+
+    fn frame_field(&mut self, offset: i32) -> ir::Value {
+        let frame = self.b.use_var(self.frame);
+        self.b.ins().load(I64, Self::flags(), frame, offset)
+    }
+
+    fn block(&self, ip: usize) -> Option<ir::Block> {
+        self.blocks.get(ip).copied().flatten()
+    }
+
+    /// Calls the helper for the instruction at `ip`, with `d` operands; if
+    /// it lets the code go on, that is at `next`.
+    fn step(&mut self, ip: usize, d: usize, next: Option<usize>) -> Option<()> {
+        let helper = self.b.ins().iconst(I64, self.u.step as usize as i64);
+        let ip_value = self.b.ins().iconst(I64, ip as i64);
+        let depth = self.b.ins().iconst(I64, d as i64);
+        // An instruction index no frame is at: the helper then never lets
+        // the code go on.
+        let expected = self.b.ins().iconst(I64, next.map_or(-1, |n| n as i64));
+        let call = self.b.ins().call_indirect(
+            self.step_signature,
+            helper,
+            &[self.regs, ip_value, depth, expected],
+        );
+        match next {
+            None => {
+                self.b.ins().jump(self.leave, &[]);
+            }
+            Some(next) => {
+                let status = self.b.inst_results(call)[0];
+                let on = self.b.create_block();
+                self.b.ins().brif(status, self.leave, &[], on, &[]);
+                self.b.switch_to_block(on);
+                self.b.seal_block(on);
+                self.reload();
+                let target = self.block(next)?;
+                self.b.ins().jump(target, &[]);
+            }
+        }
+        Some(())
+    }
+
+    fn emit(mut self, config: cranelift_codegen::isa::TargetFrontendConfig) -> Option<usize> {
+        // The entry: the instruction the frame is at.
+        self.reload();
+        let entry = self.b.block_params(self.b.current_block()?)[1];
+        let mut switch = Switch::new();
+        for (ip, block) in self.blocks.iter().enumerate() {
+            if let Some(block) = block {
+                switch.set_entry(ip as u128, *block);
+            }
+        }
+        let absent = self.b.create_block();
+        switch.emit(&mut self.b, entry, absent);
+        self.b.switch_to_block(absent);
+        self.b.set_cold_block(absent);
+        let nothing = self.b.ins().iconst(I64, NO_SUCH_ENTRY as i64);
+        self.b.ins().return_(&[nothing]);
+        for ip in 0..self.depth.len() {
+            if let Some(block) = self.block(ip) {
+                self.b.switch_to_block(block);
+                self.instruction(ip)?;
+            }
+        }
+        self.b.switch_to_block(self.leave);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().return_(&[zero]);
+        self.b.seal_all_blocks();
+        self.b.finalize(config);
+        Some(self.max_depth)
+    }
+
+    fn instruction(&mut self, ip: usize) -> Option<()> {
+        let u = self.u;
+        let bytes = u.bytes;
+        let opcode = bytes[ip];
+        let len = instruction_length(opcode);
+        let next = ip + len;
+        let d = self.depth[ip] as usize;
+        self.max_depth = self.max_depth.max(d + 1);
+        let b1 = if len > 1 { bytes[ip + 1] as usize } else { 0 };
+        let b2 = if len > 2 { bytes[ip + 2] as usize } else { 0 };
+        let wide = b1 | (b2 << 8);
+        let (_, _, flow) = effect(u, ip)?;
+        let small = matches!(opcode, 176..=189) && u.small_fast[(opcode - 176) as usize];
+        if !small && let Ok(k) = u.sites.binary_search_by_key(&ip, |c| c.ip) {
+            return self.site(&u.sites[k], d, next);
+        }
+        match opcode {
+            // Jumps.
+            0..=31 | op::BRANCH_BACK | op::BRANCH => {
+                let Flow::Jump(target) = flow else {
+                    return None;
+                };
+                let target = self.block(target)?;
+                self.b.ins().jump(target, &[]);
+            }
+            // Branches on true and false; anything else is the helper's.
+            32..=63 | op::BRANCH_IF_TRUE | op::BRANCH_IF_FALSE => {
+                let Flow::Branch(target) = flow else {
+                    return None;
+                };
+                let on_true = matches!(opcode, 32..=47 | op::BRANCH_IF_TRUE);
+                let (taken, fall) = (self.block(target)?, self.block(next)?);
+                let v = self.load_slot(d - 1);
+                let truth = self.reg(REGS_TRUE);
+                let falsity = self.reg(REGS_FALSE);
+                let is_true = self.b.ins().icmp(IntCC::Equal, v, truth);
+                let other = self.b.create_block();
+                let (if_true, if_false) = if on_true {
+                    (taken, fall)
+                } else {
+                    (fall, taken)
+                };
+                self.b.ins().brif(is_true, if_true, &[], other, &[]);
+                self.b.switch_to_block(other);
+                self.b.seal_block(other);
+                let is_false = self.b.ins().icmp(IntCC::Equal, v, falsity);
+                let slow = self.b.create_block();
+                self.b.ins().brif(is_false, if_false, &[], slow, &[]);
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                // A non-boolean: where the frame goes then is not known here.
+                self.step(ip, d, None)?;
+            }
+            112..=119 | op::PUSH_PARAMETER => {
+                let p = if opcode == op::PUSH_PARAMETER {
+                    b1
+                } else {
+                    (opcode & 7) as usize
+                };
+                // Parameter p of n is n - p words past the first.
+                let count = self.b.use_var(self.arg_count);
+                let ok =
+                    self.b
+                        .ins()
+                        .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, count, p as i64);
+                let (fast, slow) = (self.b.create_block(), self.b.create_block());
+                if p == 0 {
+                    self.b.ins().jump(slow, &[]);
+                } else {
+                    self.b.ins().brif(ok, fast, &[], slow, &[]);
+                }
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                self.step(ip, d, Some(next))?;
+                self.b.switch_to_block(fast);
+                self.b.seal_block(fast);
+                let args = self.b.use_var(self.args);
+                let v = self.b.ins().load(I64, Self::flags(), args, -(8 * p as i32));
+                self.store_slot(d, v);
+                self.next(next)?;
+            }
+            120..=127 | op::PUSH_LOCAL => {
+                let i = self.local(opcode, op::PUSH_LOCAL, b1, d)?;
+                let v = self.load_slot(i);
+                self.store_slot(d, v);
+                self.next(next)?;
+            }
+            128..=135 | op::POP_INTO_LOCAL => {
+                let i = self.local(opcode, op::POP_INTO_LOCAL, b1, d - 1)?;
+                let v = self.load_slot(d - 1);
+                self.store_slot(i, v);
+                self.next(next)?;
+            }
+            136..=143 | op::STORE_INTO_LOCAL => {
+                let i = self.local(opcode, op::STORE_INTO_LOCAL, b1, d)?;
+                let v = self.load_slot(d - 1);
+                self.store_slot(i, v);
+                self.next(next)?;
+            }
+            144..=151 | op::PUSH_LITERAL => {
+                let i = if opcode == op::PUSH_LITERAL {
+                    wide
+                } else {
+                    (opcode & 7) as usize
+                };
+                if i >= u.literal_count {
+                    return None;
+                }
+                let literals = self.frame_field(u.frame.literals);
+                let offset = i32::try_from(u.literal_base + 8 * i as i64).ok()?;
+                let v = self.b.ins().load(I64, Self::flags(), literals, offset);
+                self.store_slot(d, v);
+                self.next(next)?;
+            }
+            op::PUSH_NIL | op::PUSH_FALSE | op::PUSH_TRUE => {
+                let v = self.reg(match opcode {
+                    op::PUSH_NIL => REGS_NIL,
+                    op::PUSH_FALSE => REGS_FALSE,
+                    _ => REGS_TRUE,
+                });
+                self.store_slot(d, v);
+                self.next(next)?;
+            }
+            op::PUSH_SELF | op::PUSH_MIXIN => {
+                let v = self.frame_field(if opcode == op::PUSH_SELF {
+                    u.frame.receiver
+                } else {
+                    u.frame.mixin
+                });
+                self.store_slot(d, v);
+                self.next(next)?;
+            }
+            op::POP => self.next(next)?,
+            op::DUP => {
+                let v = self.load_slot(d.checked_sub(1)?);
+                self.store_slot(d, v);
+                self.next(next)?;
+            }
+            160..=163 | op::PUSH_INTEGER => {
+                let n = if opcode == op::PUSH_INTEGER {
+                    i64::from(i16::from_le_bytes([b1 as u8, b2 as u8]))
+                } else {
+                    i64::from(opcode) - 161
+                };
+                // A SmallInteger is its value shifted left by one.
+                let v = self.b.ins().iconst(I64, n << 1);
+                self.store_slot(d, v);
+                self.next(next)?;
+            }
+            // SmallInteger arithmetic and comparison, when both operands
+            // are SmallIntegers and the result is one.
+            176..=189 if u.small_fast[(opcode - 176) as usize] => {
+                let (x, y) = (self.load_slot(d - 2), self.load_slot(d - 1));
+                let both = self.b.ins().bor(x, y);
+                let tag = self.b.ins().band_imm_u(both, 1);
+                let (fast, slow) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(tag, slow, &[], fast, &[]);
+                self.b.switch_to_block(fast);
+                self.b.seal_block(fast);
+                let on = self.block(next)?;
+                match opcode {
+                    176 | 177 => {
+                        let (v, overflow) = if opcode == 176 {
+                            self.b.ins().sadd_overflow(x, y)
+                        } else {
+                            self.b.ins().ssub_overflow(x, y)
+                        };
+                        let store = self.b.create_block();
+                        self.b.ins().brif(overflow, slow, &[], store, &[]);
+                        self.b.switch_to_block(store);
+                        self.b.seal_block(store);
+                        self.store_slot(d - 2, v);
+                    }
+                    // `*`: the product of one operand's value and the
+                    // other as it is, if it is a SmallInteger.
+                    178 => {
+                        let a = self.b.ins().sshr_imm_u(x, 1);
+                        let low = self.b.ins().imul(a, y);
+                        let high = self.b.ins().smulhi(a, y);
+                        let sign = self.b.ins().sshr_imm_u(low, 63);
+                        let fits = self.b.ins().icmp(IntCC::Equal, high, sign);
+                        self.guard(fits, slow);
+                        self.store_slot(d - 2, low);
+                    }
+                    // `//` and `\\`, which round down: for a divisor
+                    // other than 0 and -1 (whose quotient may not be a
+                    // SmallInteger).
+                    179 | 180 => {
+                        let zero = self.b.ins().icmp_imm_u(IntCC::NotEqual, y, 0);
+                        self.guard(zero, slow);
+                        let minus = self.b.ins().icmp_imm_s(IntCC::NotEqual, y, -2);
+                        self.guard(minus, slow);
+                        // The remainder of the operands as they are is
+                        // that of their values, as a SmallInteger.
+                        let r = self.b.ins().srem(x, y);
+                        let signs = self.b.ins().bxor(r, y);
+                        let differ = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, signs, 0);
+                        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
+                        let down = self.b.ins().band(differ, some);
+                        let v = if opcode == 179 {
+                            let q = self.b.ins().sdiv(x, y);
+                            let lower = self.b.ins().iadd_imm_s(q, -1);
+                            let q = self.b.ins().select(down, lower, q);
+                            self.b.ins().ishl_imm_u(q, 1)
+                        } else {
+                            let other = self.b.ins().iadd(r, y);
+                            self.b.ins().select(down, other, r)
+                        };
+                        self.store_slot(d - 2, v);
+                    }
+                    // `<<` by 0 to 62 bits, if nothing is lost.
+                    181 => {
+                        let within =
+                            self.b
+                                .ins()
+                                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, y, 2 * 62);
+                        self.guard(within, slow);
+                        let by = self.b.ins().ushr_imm_u(y, 1);
+                        let v = self.b.ins().ishl(x, by);
+                        let back = self.b.ins().sshr(v, by);
+                        let kept = self.b.ins().icmp(IntCC::Equal, back, x);
+                        self.guard(kept, slow);
+                        self.store_slot(d - 2, v);
+                    }
+                    // `>>` of a SmallInteger that is not negative, by 0
+                    // to 63 bits.
+                    182 => {
+                        let positive =
+                            self.b
+                                .ins()
+                                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, x, 0);
+                        self.guard(positive, slow);
+                        let within =
+                            self.b
+                                .ins()
+                                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, y, 2 * 63);
+                        self.guard(within, slow);
+                        let by = self.b.ins().ushr_imm_u(y, 1);
+                        // The value of the receiver, shifted: at most 62
+                        // bits, so by 63 it is 0.
+                        let a = self.b.ins().ushr_imm_u(x, 1);
+                        let a = self.b.ins().ushr(a, by);
+                        let v = self.b.ins().ishl_imm_u(a, 1);
+                        self.store_slot(d - 2, v);
+                    }
+                    183 => {
+                        let v = self.b.ins().band(x, y);
+                        self.store_slot(d - 2, v);
+                    }
+                    184 => {
+                        let v = self.b.ins().bor(x, y);
+                        self.store_slot(d - 2, v);
+                    }
+                    _ => {
+                        let condition = match opcode {
+                            185 => IntCC::SignedLessThan,
+                            186 => IntCC::SignedGreaterThan,
+                            187 => IntCC::SignedLessThanOrEqual,
+                            188 => IntCC::SignedGreaterThanOrEqual,
+                            _ => IntCC::Equal,
+                        };
+                        let test = self.b.ins().icmp(condition, x, y);
+                        let truth = self.reg(REGS_TRUE);
+                        let falsity = self.reg(REGS_FALSE);
+                        let v = self.b.ins().select(test, truth, falsity);
+                        self.store_slot(d - 2, v);
+                    }
+                }
+                self.b.ins().jump(on, &[]);
+                // Other operands: what the site's feedback says the send
+                // does for them, if it says anything; else the helper.
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                match u.sites.binary_search_by_key(&ip, |c| c.ip) {
+                    Ok(k) => self.site(&u.sites[k], d, next)?,
+                    Err(_) => {
+                        self.b.set_cold_block(slow);
+                        self.step(ip, d, Some(next))?;
+                    }
+                }
+            }
+            // A return from the frame: the result goes where the receiver
+            // was and the frame is popped here. An activation that names
+            // the frame is told the frame is gone.
+            op::RETURN_NIL
+            | op::RETURN_FALSE
+            | op::RETURN_TRUE
+            | op::RETURN_SELF
+            | op::RETURN_TOP => {
+                let f = Self::flags();
+                let o = u.object;
+                let frame = self.b.use_var(self.frame);
+                let activation = self.b.ins().load(I64, f, frame, u.frame.activation);
+                let (retire, pop) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(activation, retire, &[], pop, &[]);
+                self.b.switch_to_block(retire);
+                self.b.seal_block(retire);
+                // SmallInteger -1.
+                let gone = self.b.ins().iconst(I64, -2);
+                self.b
+                    .ins()
+                    .store(f, gone, activation, o.slots + 8 * o.activation_frame as i32);
+                self.b.ins().jump(pop, &[]);
+                self.b.switch_to_block(pop);
+                self.b.seal_block(pop);
+                let result = match opcode {
+                    op::RETURN_NIL => self.reg(REGS_NIL),
+                    op::RETURN_FALSE => self.reg(REGS_FALSE),
+                    op::RETURN_TRUE => self.reg(REGS_TRUE),
+                    op::RETURN_SELF => self.frame_field(u.frame.receiver),
+                    _ => self.load_slot(d.checked_sub(1)?),
+                };
+                let bp = self.b.ins().load(I64, f, frame, u.frame.bp);
+                let stack = self.reg(REGS_STACK);
+                let bp8 = self.b.ins().ishl_imm_u(bp, 3);
+                let at = self.b.ins().iadd(stack, bp8);
+                self.b.ins().store(f, result, at, 0);
+                let sp = self.b.ins().iadd_imm_s(bp, 1);
+                self.b.ins().store(f, sp, self.regs, REGS_SP);
+                let below = self.b.ins().iadd_imm_s(frame, -i64::from(u.frame.size));
+                self.b.ins().store(f, below, self.regs, REGS_FRAME);
+                let returned = self.b.ins().iconst(I64, RETURNED as i64);
+                self.b.ins().return_(&[returned]);
+            }
+            // A local kept in an Array that closures share: read or
+            // written there, if it is an Array (that may be written) with
+            // that element.
+            op::PUSH_INDIRECT_LOCAL
+            | op::POP_INTO_INDIRECT_LOCAL
+            | op::STORE_INTO_INDIRECT_LOCAL => {
+                let f = Self::flags();
+                let o = u.object;
+                let push = opcode == op::PUSH_INDIRECT_LOCAL;
+                let limit = if push { d } else { d.checked_sub(1)? };
+                if b2 >= limit {
+                    return None;
+                }
+                let vector = self.load_slot(b2);
+                let slow = self.b.create_block();
+                let tag = self.b.ins().band_imm_u(vector, 1);
+                self.guard(tag, slow);
+                let header = self.b.ins().load(I64, f, vector, o.header);
+                let mask = if push {
+                    o.array_mask
+                } else {
+                    o.array_writable_mask
+                };
+                let bits = self.b.ins().band_imm_u(header, mask as i64);
+                let array = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.array as i64);
+                self.guard(array, slow);
+                let size = self.b.ins().load(ir::types::I32, f, vector, o.size);
+                let has = self
+                    .b
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThan, size, b1 as i64);
+                self.guard(has, slow);
+                let offset = o.slots + 8 * b1 as i32;
+                if push {
+                    let v = self.b.ins().load(I64, f, vector, offset);
+                    self.store_slot(d, v);
+                } else {
+                    let v = self.load_slot(d - 1);
+                    self.barrier(vector)?;
+                    self.b.ins().store(f, v, vector, offset);
+                }
+                self.next(next)?;
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                self.step(ip, d, Some(next))?;
+            }
+            // An Array of nils, or of the operands on top: written here
+            // in the nursery, if compiled code may allocate it.
+            op::PUSH_NEW_ARRAY | op::PUSH_NEW_ARRAY_WITH_ELEMENTS => {
+                let f = Self::flags();
+                let o = u.object;
+                let taken = if opcode == op::PUSH_NEW_ARRAY { 0 } else { b1 };
+                let result = d.checked_sub(taken)?;
+                let slow = self.b.create_block();
+                let first = self.reg(REGS_ARRAY_HEADER);
+                self.guard(first, slow);
+                let bytes = self.b.ins().iconst(I64, 16 + 8 * b1 as i64);
+                self.reserve(bytes, 1, slow);
+                let fresh = self.take(bytes);
+                self.b.ins().store(f, first, fresh, o.header);
+                let count = self.b.ins().iconst(I64, b1 as i64);
+                self.b.ins().store(f, count, fresh, o.size);
+                if taken == 0 {
+                    let nil = self.reg(REGS_NIL);
+                    for k in 0..b1 {
+                        self.b.ins().store(f, nil, fresh, o.slots + 8 * k as i32);
+                    }
+                } else {
+                    for k in 0..b1 {
+                        let v = self.load_slot(result + k);
+                        self.b.ins().store(f, v, fresh, o.slots + 8 * k as i32);
+                    }
+                }
+                self.store_slot(result, fresh);
+                self.next(next)?;
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                self.step(ip, d, Some(next))?;
+            }
+            // A closure: the frame's activation, made now if nothing has
+            // asked for it yet, and the closure itself, both written here
+            // in the nursery.
+            op::PUSH_CLOSURE => {
+                let Flow::Closure { copied, after } = flow else {
+                    return None;
+                };
+                let (f, o, fl) = (Self::flags(), u.object, u.frame);
+                if copied > d || after > bytes.len() {
+                    return None;
+                }
+                let word = |k: usize| o.slots + 8 * k as i32;
+                let slow = self.b.create_block();
+                let activation_header = self.reg(REGS_ACTIVATION_HEADER);
+                self.guard(activation_header, slow);
+                let closure_header = self.reg(REGS_CLOSURE_HEADER);
+                self.guard(closure_header, slow);
+                let closure_words = 2 + o.closure_copied + copied;
+                let most = 8 * (2 + o.activation_words + closure_words) as i64;
+                let most = self.b.ins().iconst(I64, most);
+                self.reserve(most, 2, slow);
+                let frame = self.b.use_var(self.frame);
+                let have = self.b.ins().load(I64, f, frame, fl.activation);
+                let (make, made) = (self.b.create_block(), self.b.create_block());
+                self.b.append_block_param(made, I64);
+                self.b.ins().brif(have, made, &[have.into()], make, &[]);
+                self.b.switch_to_block(make);
+                self.b.seal_block(make);
+                let bytes_a = self
+                    .b
+                    .ins()
+                    .iconst(I64, 8 * (2 + o.activation_words) as i64);
+                let a = self.take(bytes_a);
+                self.b.ins().store(f, activation_header, a, o.header);
+                let size = self.b.ins().iconst(I64, o.activation_words as i64);
+                self.b.ins().store(f, size, a, o.size);
+                let serial = self.b.ins().load(I64, f, frame, fl.serial);
+                let serial = self.b.ins().ishl_imm_u(serial, 1);
+                let method = self.b.ins().load(I64, f, frame, fl.method);
+                let receiver = self.b.ins().load(I64, f, frame, fl.receiver);
+                let closure = self.b.ins().load(I64, f, frame, fl.closure);
+                let nil = self.reg(REGS_NIL);
+                let closure = self.b.ins().select(closure, closure, nil);
+                let zero = self.b.ins().iconst(I64, 0);
+                for k in 0..o.activation_words {
+                    let v = if k == o.activation_frame {
+                        serial
+                    } else if k == o.activation_method {
+                        method
+                    } else if k == o.activation_receiver {
+                        receiver
+                    } else if k == o.activation_closure {
+                        closure
+                    } else {
+                        zero
+                    };
+                    self.b.ins().store(f, v, a, word(k));
+                }
+                self.b.ins().store(f, a, frame, fl.activation);
+                self.b.ins().jump(made, &[a.into()]);
+                self.b.switch_to_block(made);
+                self.b.seal_block(made);
+                let defining = self.b.block_params(made)[0];
+                let bytes_c = self.b.ins().iconst(I64, 8 * closure_words as i64);
+                let c = self.take(bytes_c);
+                self.b.ins().store(f, closure_header, c, o.header);
+                let size = self.b.ins().iconst(I64, (o.closure_copied + copied) as i64);
+                self.b.ins().store(f, size, c, o.size);
+                self.b.ins().store(f, defining, c, word(o.closure_defining));
+                let start = self.b.ins().iconst(I64, (next as i64) << 1);
+                self.b.ins().store(f, start, c, word(o.closure_initial_ip));
+                let count = self.b.ins().iconst(I64, ((b1 & 15) as i64) << 1);
+                self.b.ins().store(f, count, c, word(o.closure_num_args));
+                for k in 0..copied {
+                    let v = self.load_slot(d - copied + k);
+                    self.b.ins().store(f, v, c, word(o.closure_copied + k));
+                }
+                self.store_slot(d - copied, c);
+                self.next(after)?;
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                self.step(ip, d, Some(after))?;
+            }
+            // A non-local return, in a closure's frame whose home method's
+            // frame is alive below with nothing in between that must see
+            // the return (`ensure:`) or stops it: every frame from this
+            // one down to the home's is popped, its activation told so,
+            // and the result goes where the home's receiver was. Anything
+            // else is the helper's.
+            171..=175 => {
+                let f = Self::flags();
+                let o = u.object;
+                let fl = u.frame;
+                let size = i64::from(fl.size);
+                let word = |k: usize| o.slots + 8 * k as i32;
+                let slow = self.b.create_block();
+                let frame = self.b.use_var(self.frame);
+                let result = match opcode {
+                    171 => self.reg(REGS_NIL),
+                    172 => self.reg(REGS_FALSE),
+                    173 => self.reg(REGS_TRUE),
+                    174 => self.frame_field(fl.receiver),
+                    _ => self.load_slot(d.checked_sub(1)?),
+                };
+                let closure = self.b.ins().load(I64, f, frame, fl.closure);
+                self.guard(closure, slow);
+                let nil = self.reg(REGS_NIL);
+                // The home method's activation: the one that made the
+                // closure, or the one that made the closure that one runs,
+                // and so on outward.
+                let at = self.b.declare_var(I64);
+                self.b.def_var(at, closure);
+                let (head, found) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().jump(head, &[]);
+                self.b.switch_to_block(head);
+                let c = self.b.use_var(at);
+                let tag = self.b.ins().band_imm_u(c, 1);
+                self.guard(tag, slow);
+                let header = self.b.ins().load(I64, f, c, o.header);
+                let code = self.b.ins().band_imm_u(header, o.code_mask as i64);
+                let is = self
+                    .b
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, code, o.closure as i64);
+                self.guard(is, slow);
+                let a = self.b.ins().load(I64, f, c, word(o.closure_defining));
+                let tag = self.b.ins().band_imm_u(a, 1);
+                self.guard(tag, slow);
+                let header = self.b.ins().load(I64, f, a, o.header);
+                let code = self.b.ins().band_imm_u(header, o.code_mask as i64);
+                let is = self
+                    .b
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, code, o.activation as i64);
+                self.guard(is, slow);
+                let outer = self.b.ins().load(I64, f, a, word(o.activation_closure));
+                self.b.def_var(at, outer);
+                let home = self.b.ins().icmp(IntCC::Equal, outer, nil);
+                self.b.ins().brif(home, found, &[], head, &[]);
+                self.b.seal_block(head);
+                self.b.switch_to_block(found);
+                self.b.seal_block(found);
+                // Its frame's serial number, a SmallInteger; -1 once the
+                // frame is gone.
+                let serial = self.b.ins().load(I64, f, a, word(o.activation_frame));
+                let zero = self.b.ins().iconst(I64, 0);
+                let alive = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThanOrEqual, serial, zero);
+                self.guard(alive, slow);
+                // The frames below this one, down to that frame.
+                let frames = self.reg(REGS_FRAMES);
+                let ensure = self.reg(REGS_ENSURE);
+                let root = self.reg(REGS_SIMULATION_ROOT);
+                let dispatch = self.reg(REGS_CALLBACK_DISPATCH);
+                let p = self.b.declare_var(I64);
+                let below = self.b.ins().iadd_imm_s(frame, -size);
+                self.b.def_var(p, below);
+                let (head, cut) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().jump(head, &[]);
+                self.b.switch_to_block(head);
+                let q = self.b.use_var(p);
+                let within = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, q, frames);
+                self.guard(within, slow);
+                let its = self.b.ins().load(I64, f, q, fl.serial);
+                let its = self.b.ins().ishl_imm_u(its, 1);
+                let pass = self.b.create_block();
+                let same = self.b.ins().icmp(IntCC::Equal, its, serial);
+                self.b.ins().brif(same, cut, &[], pass, &[]);
+                self.b.switch_to_block(pass);
+                self.b.seal_block(pass);
+                let method = self.b.ins().load(I64, f, q, fl.method);
+                for stop in [ensure, root, dispatch] {
+                    let other = self.b.ins().icmp(IntCC::NotEqual, method, stop);
+                    self.guard(other, slow);
+                }
+                let header = self.b.ins().load(I64, f, method, o.header);
+                let marked = self.b.ins().band_imm_u(header, o.simulation_root as i64);
+                let plain = self.b.ins().icmp(IntCC::Equal, marked, zero);
+                self.guard(plain, slow);
+                let lower = self.b.ins().iadd_imm_s(q, -size);
+                self.b.def_var(p, lower);
+                self.b.ins().jump(head, &[]);
+                self.b.seal_block(head);
+                self.b.switch_to_block(cut);
+                self.b.seal_block(cut);
+                let home = q;
+                // From here the return happens.
+                let gone = self.b.ins().iconst(I64, -2);
+                self.b.def_var(p, frame);
+                let (head, retire, after, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                self.b.ins().jump(head, &[]);
+                self.b.switch_to_block(head);
+                let q = self.b.use_var(p);
+                let activation = self.b.ins().load(I64, f, q, fl.activation);
+                self.b.ins().brif(activation, retire, &[], after, &[]);
+                self.b.switch_to_block(retire);
+                self.b.seal_block(retire);
+                self.b
+                    .ins()
+                    .store(f, gone, activation, word(o.activation_frame));
+                self.b.ins().jump(after, &[]);
+                self.b.switch_to_block(after);
+                self.b.seal_block(after);
+                let lower = self.b.ins().iadd_imm_s(q, -size);
+                self.b.def_var(p, lower);
+                let more = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, lower, home);
+                self.b.ins().brif(more, head, &[], done, &[]);
+                self.b.seal_block(head);
+                self.b.switch_to_block(done);
+                self.b.seal_block(done);
+                let bp = self.b.ins().load(I64, f, home, fl.bp);
+                let stack = self.reg(REGS_STACK);
+                let bp8 = self.b.ins().ishl_imm_u(bp, 3);
+                let to = self.b.ins().iadd(stack, bp8);
+                self.b.ins().store(f, result, to, 0);
+                let sp = self.b.ins().iadd_imm_s(bp, 1);
+                self.b.ins().store(f, sp, self.regs, REGS_SP);
+                let below = self.b.ins().iadd_imm_s(home, -size);
+                self.b.ins().store(f, below, self.regs, REGS_FRAME);
+                let unwound = self.b.ins().iconst(I64, UNWOUND as i64);
+                self.b.ins().return_(&[unwound]);
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                self.step(ip, d, None)?;
+            }
+            // The helper's: sends, arrays and the rest.
+            _ => {
+                let expected = match flow {
+                    Flow::Next => Some(next),
+                    Flow::Closure { after, .. } => Some(after),
+                    Flow::Leave => None,
+                    Flow::Jump(_) | Flow::Branch(_) => return None,
+                };
+                self.step(ip, d, expected)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Goes on if compiled code may allocate `objects` objects of `bytes`
+    /// bytes in all here; else to `slow`. Nothing is changed.
+    fn reserve(&mut self, bytes: ir::Value, objects: i64, slow: ir::Block) {
+        let allowance = self.reg(REGS_ALLOWANCE);
+        let may = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, allowance, objects);
+        self.guard(may, slow);
+        let at = self.reg(REGS_ALLOC);
+        let limit = self.reg(REGS_ALLOC_LIMIT);
+        let end = self.b.ins().iadd(at, bytes);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, end, limit);
+        self.guard(fits, slow);
+    }
+
+    /// Allocates an object of `bytes` bytes, for which [`Emitter::reserve`]
+    /// found room, and answers the reference to it. The caller writes its
+    /// every word.
+    fn take(&mut self, bytes: ir::Value) -> ir::Value {
+        let f = Self::flags();
+        let at = self.reg(REGS_ALLOC);
+        let end = self.b.ins().iadd(at, bytes);
+        self.b.ins().store(f, end, self.regs, REGS_ALLOC);
+        let allowance = self.reg(REGS_ALLOWANCE);
+        let less = self.b.ins().iadd_imm_s(allowance, -1);
+        self.b.ins().store(f, less, self.regs, REGS_ALLOWANCE);
+        // A reference is the header's address, tagged.
+        self.b
+            .ins()
+            .iadd_imm_s(at, -i64::from(self.u.object.header))
+    }
+
+    /// Fills the `bytes` bytes of slots of the fresh object `key` with nil.
+    fn fill(&mut self, key: ir::Value, bytes: ir::Value) {
+        let f = Self::flags();
+        let nil = self.reg(REGS_NIL);
+        let (head, body, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let at = self.b.declare_var(I64);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.def_var(at, zero);
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(head);
+        let i = self.b.use_var(at);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i, bytes);
+        self.b.ins().brif(more, body, &[], done, &[]);
+        self.b.switch_to_block(body);
+        self.b.seal_block(body);
+        let to = self.b.ins().iadd(key, i);
+        self.b.ins().store(f, nil, to, self.u.object.slots);
+        let after = self.b.ins().iadd_imm_s(i, 8);
+        self.b.def_var(at, after);
+        self.b.ins().jump(head, &[]);
+        self.b.seal_block(head);
+        self.b.switch_to_block(done);
+        self.b.seal_block(done);
+    }
+
+    /// Goes on if `condition` holds; else to `slow`.
+    fn guard(&mut self, condition: ir::Value, slow: ir::Block) {
+        let on = self.b.create_block();
+        self.b.ins().brif(condition, on, &[], slow, &[]);
+        self.b.switch_to_block(on);
+        self.b.seal_block(on);
+    }
+
+    /// A send compiled from its site's feedback: the receiver's lineage
+    /// picks a case, whose action happens in line; no case, or an action
+    /// that finds what it does not cover, and the helper sends.
+    fn site(&mut self, s: &Site, d: usize, next: usize) -> Option<()> {
+        let o = self.u.object;
+        let f = Self::flags();
+        let n = s.args;
+        let key = if s.ordinary {
+            self.load_slot(d.checked_sub(1 + n)?)
+        } else {
+            d.checked_sub(n)?;
+            self.frame_field(self.u.frame.receiver)
+        };
+        let slow = self.b.create_block();
+        let (object, small) = (self.b.create_block(), self.b.create_block());
+        let tag = self.b.ins().band_imm_u(key, 1);
+        self.b.ins().brif(tag, object, &[], small, &[]);
+        self.b.switch_to_block(small);
+        self.b.seal_block(small);
+        match s.cases.iter().find(|c| c.lineage == SMALL) {
+            Some(c) => self.action(c.action, s, key, None, d, next, slow)?,
+            None => {
+                self.b.ins().jump(slow, &[]);
+            }
+        }
+        self.b.switch_to_block(object);
+        self.b.seal_block(object);
+        let header = self.b.ins().load(I64, f, key, o.header);
+        let lineage = self.b.ins().ushr_imm_u(header, i64::from(o.lineage_shift));
+        for c in s.cases.iter().filter(|c| c.lineage != SMALL) {
+            let same = self
+                .b
+                .ins()
+                .icmp_imm_u(IntCC::Equal, lineage, i64::from(c.lineage));
+            let (hit, miss) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(same, hit, &[], miss, &[]);
+            self.b.switch_to_block(hit);
+            self.b.seal_block(hit);
+            let (key, header) = match &c.path {
+                Some(path) => self.enclosing(key, header, path, slow),
+                None => (key, header),
+            };
+            self.action(c.action, s, key, Some(header), d, next, slow)?;
+            self.b.switch_to_block(miss);
+            self.b.seal_block(miss);
+        }
+        if s.mega != 0 {
+            self.mega(s, key, header, lineage, d, next, slow)?;
+        } else {
+            self.b.ins().jump(slow, &[]);
+        }
+        self.b.switch_to_block(slow);
+        self.b.seal_block(slow);
+        self.b.set_cold_block(slow);
+        self.step(s.ip, d, Some(next))
+    }
+
+    /// A megamorphic site, for a receiver `key` (an object, of the header
+    /// and lineage given) that no case is for: the table of [`Mega`]s
+    /// says what the site ran for the lineage, and that happens in line;
+    /// no entry, and the helper sends (and makes one).
+    #[allow(clippy::too_many_arguments)]
+    fn mega(
+        &mut self,
+        s: &Site,
+        key: ir::Value,
+        header: ir::Value,
+        lineage: ir::Value,
+        d: usize,
+        next: usize,
+        slow: ir::Block,
+    ) -> Option<()> {
+        let o = self.u.object;
+        let f = Self::flags();
+        let n = s.args;
+        let megas = self.reg(REGS_MEGAS);
+        let at = self
+            .b
+            .ins()
+            .iadd_imm_s(lineage, i64::from(mega_spread(s.mega)));
+        let at = self.b.ins().band_imm_u(at, MEGAS as i64 - 1);
+        let at = self.b.ins().ishl_imm_u(at, MEGA_SIZE_SHIFT);
+        let entry = self.b.ins().iadd(megas, at);
+        let found = self.b.ins().load(I64, f, entry, MEGA_KEY);
+        let key_bits = self.b.ins().iconst(I64, mega_key(s.mega, 0) as i64);
+        let want = self.b.ins().bor(lineage, key_bits);
+        let same = self.b.ins().icmp(IntCC::Equal, found, want);
+        self.guard(same, slow);
+        let word = self.b.ins().load(I64, f, entry, MEGA_KIND);
+        let kind = self.b.ins().band_imm_u(word, 0xff);
+        let a = self.b.ins().load(I64, f, entry, MEGA_A);
+        // The object the send runs with: the receiver, or (a send to the
+        // frame's receiver) the object enclosing it that the entry gives
+        // the way to.
+        let (key, header) = if s.ordinary {
+            (key, header)
+        } else {
+            let (object, first) = (self.b.declare_var(I64), self.b.declare_var(I64));
+            self.b.def_var(object, key);
+            self.b.def_var(first, header);
+            let path = self.b.ins().load(I64, f, entry, MEGA_PATH);
+            let (out, on) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(path, out, &[], on, &[]);
+            self.b.switch_to_block(out);
+            self.b.seal_block(out);
+            let slot = |k: usize| o.slots + 8 * k as i32;
+            let classes = self.reg(REGS_CLASSES);
+            let id = self.b.ins().ushr_imm_u(header, i64::from(o.class_shift));
+            let id = self.b.ins().band_imm_u(id, o.id_mask as i64);
+            let at = self.b.ins().ishl_imm_u(id, 3);
+            let at = self.b.ins().iadd(classes, at);
+            let class = self.b.ins().load(I64, f, at, -8);
+            let (up, left) = (self.b.declare_var(I64), self.b.declare_var(I64));
+            let hops = self.b.ins().ushr_imm_u(path, 32);
+            let hops = self.b.ins().band_imm_u(hops, 0xff);
+            self.b.def_var(up, class);
+            self.b.def_var(left, hops);
+            let (head, body, done) = (
+                self.b.create_block(),
+                self.b.create_block(),
+                self.b.create_block(),
+            );
+            self.b.ins().jump(head, &[]);
+            self.b.switch_to_block(head);
+            let more = self.b.use_var(left);
+            self.b.ins().brif(more, body, &[], done, &[]);
+            self.b.switch_to_block(body);
+            self.b.seal_block(body);
+            let class = self.b.use_var(up);
+            let above = self
+                .b
+                .ins()
+                .load(I64, f, class, slot(o.behavior_superclass));
+            self.b.def_var(up, above);
+            let fewer = self.b.ins().iadd_imm_s(more, -1);
+            self.b.def_var(left, fewer);
+            self.b.ins().jump(head, &[]);
+            self.b.seal_block(head);
+            self.b.switch_to_block(done);
+            self.b.seal_block(done);
+            let class = self.b.use_var(up);
+            let outer = self.b.ins().load(I64, f, class, slot(o.behavior_enclosing));
+            let tag = self.b.ins().band_imm_u(outer, 1);
+            self.guard(tag, slow);
+            let outer_header = self.b.ins().load(I64, f, outer, o.header);
+            let lineage = self
+                .b
+                .ins()
+                .ushr_imm_u(outer_header, i64::from(o.lineage_shift));
+            let want = self.b.ins().band_imm_u(path, 0xffff_ffff);
+            let same = self.b.ins().icmp(IntCC::Equal, lineage, want);
+            self.guard(same, slow);
+            self.b.def_var(object, outer);
+            self.b.def_var(first, outer_header);
+            self.b.ins().jump(on, &[]);
+            self.b.switch_to_block(on);
+            self.b.seal_block(on);
+            (self.b.use_var(object), self.b.use_var(first))
+        };
+        // An accessor, if the send has an accessor's arguments.
+        if n <= 1 {
+            let (accessor, setter) = if n == 0 {
+                (MEGA_GET, false)
+            } else {
+                (MEGA_SET, true)
+            };
+            let is = self.b.ins().icmp_imm_u(IntCC::Equal, kind, accessor as i64);
+            let (hit, miss) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(is, hit, &[], miss, &[]);
+            self.b.switch_to_block(hit);
+            self.b.seal_block(hit);
+            let mask = if setter {
+                o.writable_mask
+            } else {
+                o.regular_mask
+            };
+            let bits = self.b.ins().band_imm_u(header, mask as i64);
+            let plain = self.b.ins().icmp_imm_u(IntCC::Equal, bits, 0);
+            self.guard(plain, slow);
+            let size = self.b.ins().load(ir::types::I32, f, key, o.size);
+            let size = self.b.ins().uextend(I64, size);
+            let has = self.b.ins().icmp(IntCC::UnsignedGreaterThan, size, a);
+            self.guard(has, slow);
+            let offset = self.b.ins().ishl_imm_u(a, 3);
+            let slot = self.b.ins().iadd(key, offset);
+            let result = if s.ordinary { d - 1 - n } else { d - n };
+            if setter {
+                let value = self.load_slot(d - 1);
+                self.barrier(key)?;
+                self.b.ins().store(f, value, slot, o.slots);
+                self.store_slot(result, key);
+            } else {
+                let v = self.b.ins().load(I64, f, slot, o.slots);
+                self.store_slot(result, v);
+            }
+            self.next(next)?;
+            self.b.switch_to_block(miss);
+            self.b.seal_block(miss);
+        }
+        let is = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::Equal, kind, MEGA_CALL as i64);
+        self.guard(is, slow);
+        let locals = self.b.ins().ushr_imm_u(word, 8);
+        let targets = self.reg(REGS_TARGETS);
+        let offset = self.b.ins().imul_imm_s(a, TARGET_SIZE);
+        let target = self.b.ins().iadd(targets, offset);
+        let site_code = self.b.ins().iadd_imm_s(a, 1);
+        let site_code = self.b.ins().ireduce(ir::types::I32, site_code);
+        self.call_at(s, key, target, site_code, Err(locals), d, next, slow)
+    }
+
+    /// The object enclosing `key` (whose first header word is `header`)
+    /// that `path` leads to, and its first header word; to `slow` if an
+    /// object on the way has not the lineage the path gives.
+    fn enclosing(
+        &mut self,
+        key: ir::Value,
+        header: ir::Value,
+        path: &Path,
+        slow: ir::Block,
+    ) -> (ir::Value, ir::Value) {
+        let o = self.u.object;
+        let f = Self::flags();
+        let word = |k: usize| o.slots + 8 * k as i32;
+        let classes = self.reg(REGS_CLASSES);
+        let (mut key, mut header) = (key, header);
+        for k in 0..path.n {
+            let id = self.b.ins().ushr_imm_u(header, i64::from(o.class_shift));
+            let id = self.b.ins().band_imm_u(id, o.id_mask as i64);
+            let at = self.b.ins().ishl_imm_u(id, 3);
+            let at = self.b.ins().iadd(classes, at);
+            let mut class = self.b.ins().load(I64, f, at, -8);
+            for _ in 0..path.hops[k] {
+                class = self
+                    .b
+                    .ins()
+                    .load(I64, f, class, word(o.behavior_superclass));
+            }
+            key = self.b.ins().load(I64, f, class, word(o.behavior_enclosing));
+            let tag = self.b.ins().band_imm_u(key, 1);
+            self.guard(tag, slow);
+            header = self.b.ins().load(I64, f, key, o.header);
+            let lineage = self.b.ins().ushr_imm_u(header, i64::from(o.lineage_shift));
+            let same = self
+                .b
+                .ins()
+                .icmp_imm_u(IntCC::Equal, lineage, i64::from(path.lineages[k]));
+            self.guard(same, slow);
+        }
+        (key, header)
+    }
+
+    /// The index an `at:` or `at:put:` names, from zero, if `index` is a
+    /// SmallInteger within the Array `key`; else to `slow`. Answers the
+    /// element's address less the slots' offset.
+    fn element(&mut self, key: ir::Value, index: ir::Value, slow: ir::Block) -> ir::Value {
+        let o = self.u.object;
+        let tag = self.b.ins().band_imm_u(index, 1);
+        let small = self.b.ins().icmp_imm_u(IntCC::Equal, tag, 0);
+        self.guard(small, slow);
+        // SmallInteger i is 2i: 2i - 2 is twice the index from zero.
+        let twice = self.b.ins().iadd_imm_s(index, -2);
+        let size = self
+            .b
+            .ins()
+            .load(ir::types::I32, Self::flags(), key, o.size);
+        let size = self.b.ins().uextend(I64, size);
+        let limit = self.b.ins().ishl_imm_u(size, 1);
+        let within = self.b.ins().icmp(IntCC::UnsignedLessThan, twice, limit);
+        self.guard(within, slow);
+        let offset = self.b.ins().ishl_imm_u(twice, 2);
+        self.b.ins().iadd(key, offset)
+    }
+
+    /// The write barrier: marks the card of object `key`.
+    fn barrier(&mut self, key: ir::Value) -> Option<()> {
+        let o = self.u.object;
+        let address = self.b.ins().iadd_imm_s(key, i64::from(o.header));
+        let chunk = self.b.ins().band_imm_u(address, !(o.chunk - 1) as i64);
+        let within = self.b.ins().isub(address, chunk);
+        let card = self.b.ins().ushr_imm_u(within, i64::from(o.card_shift));
+        let cards = self.b.ins().iadd(chunk, card);
+        let one = self.b.ins().iconst(ir::types::I8, 1);
+        self.b
+            .ins()
+            .store(Self::flags(), one, cards, i32::try_from(o.cards).ok()?);
+        Some(())
+    }
+
+    /// One case of a site, for the receiver `key` (with its first header
+    /// word, if it is an object). Ends the block: on at `next`, or to
+    /// `slow` with nothing changed.
+    #[allow(clippy::too_many_arguments)]
+    fn action(
+        &mut self,
+        action: Action,
+        s: &Site,
+        key: ir::Value,
+        header: Option<ir::Value>,
+        d: usize,
+        next: usize,
+        slow: ir::Block,
+    ) -> Option<()> {
+        let o = self.u.object;
+        let f = Self::flags();
+        let n = s.args;
+        // Where the answer goes: in place of the receiver, or of the
+        // first argument, or on top.
+        let result = if s.ordinary { d - 1 - n } else { d - n };
+        let masked = |e: &mut Self, mask: u64, want: u64| {
+            let header = header?;
+            let bits = e.b.ins().band_imm_u(header, mask as i64);
+            let same = e.b.ins().icmp_imm_u(IntCC::Equal, bits, want as i64);
+            e.guard(same, slow);
+            Some(())
+        };
+        match action {
+            Action::Get(slot) | Action::Set(slot) => {
+                let setter = action == Action::Set(slot);
+                if n != usize::from(setter) {
+                    return None;
+                }
+                let mask = if setter {
+                    o.writable_mask
+                } else {
+                    o.regular_mask
+                };
+                masked(self, mask, 0)?;
+                let size = self.b.ins().load(ir::types::I32, f, key, o.size);
+                let has = self
+                    .b
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThan, size, slot as i64);
+                self.guard(has, slow);
+                let offset = i32::try_from(i64::from(o.slots) + 8 * slot as i64).ok()?;
+                if setter {
+                    let value = self.load_slot(d - 1);
+                    self.barrier(key)?;
+                    self.b.ins().store(f, value, key, offset);
+                    // The answer is the receiver.
+                    self.store_slot(result, key);
+                } else {
+                    let v = self.b.ins().load(I64, f, key, offset);
+                    self.store_slot(result, v);
+                }
+                self.next(next)
+            }
+            Action::Itself => {
+                self.store_slot(result, key);
+                self.next(next)
+            }
+            Action::Size => {
+                if n != 0 {
+                    return None;
+                }
+                // An Array's elements, or the bytes of a String or
+                // ByteArray: the size is their number.
+                let bits = self.b.ins().band_imm_u(header?, o.array_mask as i64);
+                let from = self.b.ins().iadd_imm_s(bits, -(o.bytes as i64));
+                let sized = self.b.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThanOrEqual,
+                    from,
+                    (o.array - o.bytes) as i64,
+                );
+                self.guard(sized, slow);
+                let size = self.b.ins().load(ir::types::I32, f, key, o.size);
+                let size = self.b.ins().uextend(I64, size);
+                let v = self.b.ins().ishl_imm_u(size, 1);
+                self.store_slot(result, v);
+                self.next(next)
+            }
+            Action::At => {
+                if n != 1 {
+                    return None;
+                }
+                let bits = self.b.ins().band_imm_u(header?, o.array_mask as i64);
+                let array = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.array as i64);
+                let (elements, bytes) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(array, elements, &[], bytes, &[]);
+                self.b.switch_to_block(elements);
+                self.b.seal_block(elements);
+                let index = self.load_slot(d - 1);
+                let at = self.element(key, index, slow);
+                let v = self.b.ins().load(I64, f, at, o.slots);
+                self.store_slot(result, v);
+                self.next(next)?;
+                // A String or ByteArray: the byte, as a SmallInteger.
+                self.b.switch_to_block(bytes);
+                self.b.seal_block(bytes);
+                let from = self.b.ins().iadd_imm_s(bits, -(o.bytes as i64));
+                let has = self.b.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThanOrEqual,
+                    from,
+                    (o.string - o.bytes) as i64,
+                );
+                self.guard(has, slow);
+                let index = self.load_slot(d - 1);
+                // `element` answers the address for words: an eighth of
+                // the way there is the byte's.
+                let at = self.element(key, index, slow);
+                let offset = self.b.ins().isub(at, key);
+                let offset = self.b.ins().ushr_imm_u(offset, 3);
+                let at = self.b.ins().iadd(key, offset);
+                let byte = self.b.ins().uload8(I64, f, at, o.slots);
+                let v = self.b.ins().ishl_imm_u(byte, 1);
+                self.store_slot(result, v);
+                self.next(next)
+            }
+            Action::AtPut => {
+                if n != 2 {
+                    return None;
+                }
+                masked(self, o.array_writable_mask, o.array)?;
+                let index = self.load_slot(d - 2);
+                let value = self.load_slot(d - 1);
+                let at = self.element(key, index, slow);
+                self.barrier(key)?;
+                self.b.ins().store(f, value, at, o.slots);
+                // The answer is the value.
+                self.store_slot(result, value);
+                self.next(next)
+            }
+            Action::Identical => {
+                if n != 1 {
+                    return None;
+                }
+                let other = self.load_slot(d - 1);
+                let same = self.b.ins().icmp(IntCC::Equal, key, other);
+                let truth = self.reg(REGS_TRUE);
+                let falsity = self.reg(REGS_FALSE);
+                let v = self.b.ins().select(same, truth, falsity);
+                self.store_slot(result, v);
+                self.next(next)
+            }
+            Action::BitAnd | Action::BitOr | Action::BitXor => {
+                // Of two SmallIntegers, whose tags are zero: so is the
+                // result's.
+                if n != 1 || header.is_some() {
+                    return None;
+                }
+                let other = self.load_slot(d - 1);
+                let tag = self.b.ins().band_imm_u(other, 1);
+                let small = self.b.ins().icmp_imm_u(IntCC::Equal, tag, 0);
+                self.guard(small, slow);
+                let v = match action {
+                    Action::BitAnd => self.b.ins().band(key, other),
+                    Action::BitOr => self.b.ins().bor(key, other),
+                    _ => self.b.ins().bxor(key, other),
+                };
+                self.store_slot(result, v);
+                self.next(next)
+            }
+            Action::Quo | Action::Rem => {
+                // Of two SmallIntegers, the divisor not 0 or -1 (whose
+                // quotient may not be a SmallInteger).
+                if n != 1 || header.is_some() {
+                    return None;
+                }
+                let other = self.load_slot(d - 1);
+                let tag = self.b.ins().band_imm_u(other, 1);
+                let small = self.b.ins().icmp_imm_u(IntCC::Equal, tag, 0);
+                self.guard(small, slow);
+                let zero = self.b.ins().icmp_imm_u(IntCC::NotEqual, other, 0);
+                self.guard(zero, slow);
+                let minus = self.b.ins().icmp_imm_s(IntCC::NotEqual, other, -2);
+                self.guard(minus, slow);
+                let v = if action == Action::Quo {
+                    let q = self.b.ins().sdiv(key, other);
+                    self.b.ins().ishl_imm_u(q, 1)
+                } else {
+                    self.b.ins().srem(key, other)
+                };
+                self.store_slot(result, v);
+                self.next(next)
+            }
+            Action::Compare(comparison) => {
+                // Of two Floats: false if either is not a number.
+                if n != 1 {
+                    return None;
+                }
+                masked(self, o.code_mask, o.float)?;
+                let other = self.load_slot(d - 1);
+                let tag = self.b.ins().band_imm_u(other, 1);
+                self.guard(tag, slow);
+                let its = self.b.ins().load(I64, f, other, o.header);
+                let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
+                let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
+                self.guard(float, slow);
+                let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
+                let y = self.b.ins().load(ir::types::F64, f, other, o.slots);
+                let condition = match comparison {
+                    Comparison::Less => FloatCC::LessThan,
+                    Comparison::Greater => FloatCC::GreaterThan,
+                    Comparison::LessEqual => FloatCC::LessThanOrEqual,
+                    Comparison::GreaterEqual => FloatCC::GreaterThanOrEqual,
+                    Comparison::Equal => FloatCC::Equal,
+                };
+                let test = self.b.ins().fcmp(condition, x, y);
+                let truth = self.reg(REGS_TRUE);
+                let falsity = self.reg(REGS_FALSE);
+                let v = self.b.ins().select(test, truth, falsity);
+                self.store_slot(result, v);
+                self.next(next)
+            }
+            Action::Value => {
+                let header = header?;
+                self.value(s, key, header, d, next, slow)
+            }
+            Action::New => {
+                // The receiver is a class. One the table has: an object
+                // of its slots, all nil. One it has not: the runtime is
+                // told, for the next time.
+                if n != 0 || header.is_none() {
+                    return None;
+                }
+                let news = self.reg(REGS_NEWS);
+                let index = self.b.ins().ushr_imm_u(key, 4);
+                let index = self.b.ins().band_imm_u(index, NEWS as i64 - 1);
+                let offset = self.b.ins().imul_imm_s(index, NEW_SIZE);
+                let entry = self.b.ins().iadd(news, offset);
+                let class = self.b.ins().load(I64, f, entry, NEW_CLASS);
+                let known = self.b.ins().icmp(IntCC::Equal, class, key);
+                let (hit, miss) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(known, hit, &[], miss, &[]);
+                self.b.switch_to_block(miss);
+                self.b.seal_block(miss);
+                self.b.set_cold_block(miss);
+                let learn = self.b.ins().iconst(I64, self.u.learn as usize as i64);
+                self.b
+                    .ins()
+                    .call_indirect(self.entry_signature, learn, &[self.regs, key]);
+                self.b.ins().jump(slow, &[]);
+                self.b.switch_to_block(hit);
+                self.b.seal_block(hit);
+                let slots = self.b.ins().load(I64, f, entry, NEW_SLOTS);
+                let slot_bytes = self.b.ins().ishl_imm_u(slots, 3);
+                let bytes = self.b.ins().iadd_imm_s(slot_bytes, 16);
+                self.reserve(bytes, 1, slow);
+                let fresh = self.take(bytes);
+                let first = self.b.ins().load(I64, f, entry, NEW_HEADER);
+                self.b.ins().store(f, first, fresh, o.header);
+                self.b.ins().store(f, slots, fresh, o.size);
+                self.fill(fresh, slot_bytes);
+                self.store_slot(result, fresh);
+                self.max_depth = self.max_depth.max(result + 1);
+                self.next(next)
+            }
+            Action::NewArray => {
+                if n != 1 || header.is_none() {
+                    return None;
+                }
+                let class = self.reg(REGS_ARRAY_CLASS);
+                let array = self.b.ins().icmp(IntCC::Equal, class, key);
+                self.guard(array, slow);
+                let first = self.reg(REGS_ARRAY_HEADER);
+                self.guard(first, slow);
+                // A SmallInteger from 0 to the most made here: its tag
+                // is zero, and it is twice the count.
+                let twice = self.load_slot(d - 1);
+                let tag = self.b.ins().band_imm_u(twice, 1);
+                let small = self.b.ins().icmp_imm_u(IntCC::Equal, tag, 0);
+                self.guard(small, slow);
+                let few = self.b.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThanOrEqual,
+                    twice,
+                    2 * MAX_NEW_ELEMENTS,
+                );
+                self.guard(few, slow);
+                let element_bytes = self.b.ins().ishl_imm_u(twice, 2);
+                let bytes = self.b.ins().iadd_imm_s(element_bytes, 16);
+                self.reserve(bytes, 1, slow);
+                let fresh = self.take(bytes);
+                self.b.ins().store(f, first, fresh, o.header);
+                let count = self.b.ins().ushr_imm_u(twice, 1);
+                self.b.ins().store(f, count, fresh, o.size);
+                self.fill(fresh, element_bytes);
+                self.store_slot(result, fresh);
+                self.next(next)
+            }
+            Action::Call { code, locals } => {
+                header?;
+                self.call(s, key, code, locals, d, next, slow)
+            }
+        }
+    }
+
+    /// A send in line to an ordinary method, for a receiver of the case's
+    /// lineage: if the method is compiled, and there is room for its
+    /// frame, its operands and one more level of the machine's stack, the
+    /// frame is pushed here as the interpreter would push it, and the
+    /// method's code is called. Otherwise to `slow`.
+    #[allow(clippy::too_many_arguments)]
+    fn call(
+        &mut self,
+        s: &Site,
+        key: ir::Value,
+        index: usize,
+        local_count: usize,
+        d: usize,
+        next: usize,
+        slow: ir::Block,
+    ) -> Option<()> {
+        if local_count > MAX_INLINE_LOCALS {
+            self.b.ins().jump(slow, &[]);
+            return Some(());
+        }
+        let targets = self.reg(REGS_TARGETS);
+        let offset = i64::try_from(index).ok()?.checked_mul(TARGET_SIZE)?;
+        let target = self.b.ins().iadd_imm_s(targets, offset);
+        let site_code = self
+            .b
+            .ins()
+            .iconst(ir::types::I32, i64::try_from(index + 1).ok()?);
+        self.call_at(s, key, target, site_code, Ok(local_count), d, next, slow)
+    }
+
+    /// [`Emitter::call`], of the method whose entry in the table of
+    /// targets is at `target` (`site_code` is the index of its code and
+    /// one), with the locals given: a number, or a value that is one.
+    #[allow(clippy::too_many_arguments)]
+    fn call_at(
+        &mut self,
+        s: &Site,
+        key: ir::Value,
+        target: ir::Value,
+        site_code: ir::Value,
+        local_count: Result<usize, ir::Value>,
+        d: usize,
+        next: usize,
+        slow: ir::Block,
+    ) -> Option<()> {
+        let fl = self.u.frame;
+        let f = Self::flags();
+        let n = s.args;
+        let targets = target;
+        let at = |field: i64| i32::try_from(field).ok();
+        // The method is compiled.
+        let code = self.b.ins().load(I64, f, targets, at(TARGET_CODE)?);
+        self.guard(code, slow);
+        // Room for a frame.
+        let frame = self.b.use_var(self.frame);
+        let callee = self.b.ins().iadd_imm_s(frame, i64::from(fl.size));
+        let limit = self.reg(REGS_FRAMES_LIMIT);
+        let fits = self.b.ins().icmp(IntCC::UnsignedLessThan, callee, limit);
+        self.guard(fits, slow);
+        // For a level of the machine's stack.
+        let room = self.reg(REGS_ROOM);
+        self.guard(room, slow);
+        // And for the method's operands.
+        let present = usize::from(s.ordinary);
+        let base = self.b.use_var(self.base);
+        let locals = self.b.ins().iadd_imm_s(base, 8 * (d + 1 - present) as i64);
+        let need = self.b.ins().load(I64, f, targets, at(TARGET_NEED)?);
+        let need8 = self.b.ins().ishl_imm_u(need, 3);
+        let top = self.b.ins().iadd(locals, need8);
+        let limit = self.reg(REGS_STACK_LIMIT);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, top, limit);
+        self.guard(fits, slow);
+        // From here the send happens. A receiver that is not on the stack
+        // goes below the arguments.
+        if !s.ordinary {
+            for i in (d - n..d).rev() {
+                let v = self.load_slot(i);
+                self.store_slot(i + 1, v);
+            }
+            self.store_slot(d - n, key);
+        }
+        self.max_depth = self.max_depth.max(d + 2);
+        let next_ip = self.b.ins().iconst(I64, next as i64);
+        self.b.ins().store(f, next_ip, frame, fl.ip);
+        match local_count {
+            Ok(count) => {
+                let nil = self.reg(REGS_NIL);
+                for i in 0..count {
+                    self.b.ins().store(f, nil, locals, (8 * i) as i32);
+                }
+            }
+            Err(count) => {
+                let bytes = self.b.ins().ishl_imm_u(count, 3);
+                let below = self
+                    .b
+                    .ins()
+                    .iadd_imm_s(locals, -i64::from(self.u.object.slots));
+                self.fill(below, bytes);
+            }
+        }
+        let serials = self.reg(REGS_SERIAL);
+        let serial = self.b.ins().load(I64, f, serials, 0);
+        let after = self.b.ins().iadd_imm_s(serial, 1);
+        self.b.ins().store(f, after, serials, 0);
+        let lp = self.b.ins().load(I64, f, frame, fl.lp);
+        let own = self.b.ins().load(I64, f, frame, fl.serial);
+        let bp = self.b.ins().iadd_imm_s(lp, (d - n - present) as i64);
+        let callee_lp = self.b.ins().iadd_imm_s(lp, (d + 1 - present) as i64);
+        let method = self.b.ins().load(I64, f, targets, at(TARGET_METHOD)?);
+        let literals = self.b.ins().load(I64, f, targets, at(TARGET_LITERALS)?);
+        let mixin = self.b.ins().load(I64, f, targets, at(TARGET_MIXIN)?);
+        let zero = self.b.ins().iconst(I64, 0);
+        let zero32 = self.b.ins().iconst(ir::types::I32, 0);
+        let count = self.b.ins().iconst(I64, n as i64);
+        for (v, offset) in [
+            (serial, fl.serial),
+            (method, fl.method),
+            (literals, fl.literals),
+            (mixin, fl.mixin),
+            (key, fl.receiver),
+            (zero, fl.activation),
+            (zero, fl.closure),
+            (zero32, fl.code),
+            (site_code, fl.site_code),
+            (bp, fl.bp),
+            (count, fl.arg_count),
+            (callee_lp, fl.lp),
+            (zero, fl.ip),
+        ] {
+            self.b.ins().store(f, v, callee, offset);
+        }
+        self.b.ins().store(f, callee, self.regs, REGS_FRAME);
+        let less = self.b.ins().iadd_imm_s(room, -1);
+        self.b.ins().store(f, less, self.regs, REGS_ROOM);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(self.entry_signature, code, &[self.regs, zero]);
+        let status = self.b.inst_results(call)[0];
+        self.b.ins().store(f, room, self.regs, REGS_ROOM);
+        let returned = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::Equal, status, RETURNED as i64);
+        let (on, other) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(returned, on, &[], other, &[]);
+        self.b.switch_to_block(other);
+        self.b.seal_block(other);
+        self.b.set_cold_block(other);
+        self.unwound(status, frame, on);
+        self.resume(own, next, on)?;
+        self.b.switch_to_block(on);
+        self.b.seal_block(on);
+        self.reload();
+        self.next(next)
+    }
+
+    /// After code called in line answered `status`: if that is a non-local
+    /// return in line ([`UNWOUND`]), goes to `on` if it came down to this
+    /// frame (`frame`, so that the frame is on top again with the result
+    /// pushed, as after an ordinary return), and else passes it on to this
+    /// code's caller, this frame being gone.
+    fn unwound(&mut self, status: ir::Value, frame: ir::Value, on: ir::Block) {
+        let is = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::Equal, status, UNWOUND as i64);
+        let (cut, pass, other) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.ins().brif(is, cut, &[], other, &[]);
+        self.b.switch_to_block(cut);
+        self.b.seal_block(cut);
+        let top = self.reg(REGS_FRAME);
+        let here = self.b.ins().icmp(IntCC::Equal, top, frame);
+        self.b.ins().brif(here, on, &[], pass, &[]);
+        self.b.switch_to_block(pass);
+        self.b.seal_block(pass);
+        let unwound = self.b.ins().iconst(I64, UNWOUND as i64);
+        self.b.ins().return_(&[unwound]);
+        self.b.switch_to_block(other);
+        self.b.seal_block(other);
+    }
+
+    /// After code called in line left: asks the runtime whether this
+    /// frame (serial number `own`) may go on at `next` all the same; to
+    /// `on` if so, else leaves.
+    fn resume(&mut self, own: ir::Value, next: usize, on: ir::Block) -> Option<()> {
+        let helper = self.b.ins().iconst(I64, self.u.resume as usize as i64);
+        let next_ip = self.b.ins().iconst(I64, next as i64);
+        let depth = *self.depth.get(next)?;
+        if depth == NO_ENTRY {
+            return None;
+        }
+        let depth = self.b.ins().iconst(I64, i64::from(depth));
+        let epoch = self.b.ins().iconst(I64, self.u.epoch as i64);
+        let call = self.b.ins().call_indirect(
+            self.resume_signature,
+            helper,
+            &[self.regs, own, next_ip, depth, epoch],
+        );
+        let status = self.b.inst_results(call)[0];
+        self.b.ins().brif(status, self.leave, &[], on, &[]);
+        Some(())
+    }
+
+    /// A closure's `value` in line: if `key` is a closure of the send's
+    /// arity whose method is compiled, and there is room, its frame is
+    /// pushed as the interpreter would push it (the values it copied are
+    /// its first locals) and the method's code is called at the closure's
+    /// body. Otherwise to `slow`.
+    fn value(
+        &mut self,
+        s: &Site,
+        key: ir::Value,
+        header: ir::Value,
+        d: usize,
+        next: usize,
+        slow: ir::Block,
+    ) -> Option<()> {
+        let (o, fl) = (self.u.object, self.u.frame);
+        let f = Self::flags();
+        let n = s.args;
+        if !s.ordinary {
+            return None;
+        }
+        let word = |i: usize| o.slots + 8 * i as i32;
+        let is = |e: &mut Self, header: ir::Value, code: u64| {
+            let bits = e.b.ins().band_imm_u(header, o.code_mask as i64);
+            let same = e.b.ins().icmp_imm_u(IntCC::Equal, bits, code as i64);
+            e.guard(same, slow);
+        };
+        let object = |e: &mut Self, v: ir::Value, code: u64| {
+            let tag = e.b.ins().band_imm_u(v, 1);
+            e.guard(tag, slow);
+            let header = e.b.ins().load(I64, f, v, o.header);
+            is(e, header, code);
+        };
+        // A closure of this many arguments.
+        is(self, header, o.closure);
+        let arity = self.b.ins().load(I64, f, key, word(o.closure_num_args));
+        let same = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::Equal, arity, (n as i64) << 1);
+        self.guard(same, slow);
+        // Made by an activation of a method that is compiled.
+        let defining = self.b.ins().load(I64, f, key, word(o.closure_defining));
+        object(self, defining, o.activation);
+        let method = self
+            .b
+            .ins()
+            .load(I64, f, defining, word(o.activation_method));
+        let receiver = self
+            .b
+            .ins()
+            .load(I64, f, defining, word(o.activation_receiver));
+        object(self, method, o.method);
+        // The index of its code, a SmallInteger: twice the index.
+        let index2 = self.b.ins().load(I64, f, method, word(o.method_code));
+        let targets = self.reg(REGS_TARGETS);
+        let scaled = self.b.ins().imul_imm_s(index2, TARGET_SIZE / 2);
+        let target = self.b.ins().iadd(targets, scaled);
+        let code = self.b.ins().load(I64, f, target, TARGET_CODE as i32);
+        self.guard(code, slow);
+        let compiled = self.b.ins().load(I64, f, target, TARGET_METHOD as i32);
+        let same = self.b.ins().icmp(IntCC::Equal, compiled, method);
+        self.guard(same, slow);
+        // Room for a frame, a level of the machine's stack, and the
+        // method's operands, of which the copied values are the first.
+        let frame = self.b.use_var(self.frame);
+        let callee = self.b.ins().iadd_imm_s(frame, i64::from(fl.size));
+        let limit = self.reg(REGS_FRAMES_LIMIT);
+        let fits = self.b.ins().icmp(IntCC::UnsignedLessThan, callee, limit);
+        self.guard(fits, slow);
+        let room = self.reg(REGS_ROOM);
+        self.guard(room, slow);
+        let size = self.b.ins().load(ir::types::I32, f, key, o.size);
+        let size = self.b.ins().uextend(I64, size);
+        let copied = self.b.ins().iadd_imm_s(size, -(o.closure_copied as i64));
+        let need = self.b.ins().load(I64, f, target, TARGET_NEED as i32);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, copied, need);
+        self.guard(fits, slow);
+        let base = self.b.use_var(self.base);
+        let locals = self.b.ins().iadd_imm_s(base, 8 * d as i64);
+        let need8 = self.b.ins().ishl_imm_u(need, 3);
+        let top = self.b.ins().iadd(locals, need8);
+        let limit = self.reg(REGS_STACK_LIMIT);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, top, limit);
+        self.guard(fits, slow);
+        // From here the send happens, unless the method's code has no
+        // entry where the closure's body starts (below).
+        let next_ip = self.b.ins().iconst(I64, next as i64);
+        self.b.ins().store(f, next_ip, frame, fl.ip);
+        // The copied values, onto the stack.
+        let copied8 = self.b.ins().ishl_imm_u(copied, 3);
+        let (head, body, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let at = self.b.declare_var(I64);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.def_var(at, zero);
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(head);
+        let i = self.b.use_var(at);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i, copied8);
+        self.b.ins().brif(more, body, &[], done, &[]);
+        self.b.switch_to_block(body);
+        self.b.seal_block(body);
+        let from = self.b.ins().iadd(key, i);
+        let v = self.b.ins().load(I64, f, from, word(o.closure_copied));
+        let to = self.b.ins().iadd(locals, i);
+        self.b.ins().store(f, v, to, 0);
+        let after = self.b.ins().iadd_imm_s(i, 8);
+        self.b.def_var(at, after);
+        self.b.ins().jump(head, &[]);
+        self.b.seal_block(head);
+        self.b.switch_to_block(done);
+        self.b.seal_block(done);
+        self.max_depth = self.max_depth.max(d + 1);
+        let serials = self.reg(REGS_SERIAL);
+        let serial = self.b.ins().load(I64, f, serials, 0);
+        let after = self.b.ins().iadd_imm_s(serial, 1);
+        self.b.ins().store(f, after, serials, 0);
+        let lp = self.b.ins().load(I64, f, frame, fl.lp);
+        let own = self.b.ins().load(I64, f, frame, fl.serial);
+        let bp = self.b.ins().iadd_imm_s(lp, (d - n - 1) as i64);
+        let callee_lp = self.b.ins().iadd_imm_s(lp, d as i64);
+        let literals = self.b.ins().load(I64, f, target, TARGET_LITERALS as i32);
+        let mixin = self.b.ins().load(I64, f, target, TARGET_MIXIN as i32);
+        let start2 = self.b.ins().load(I64, f, key, word(o.closure_initial_ip));
+        let start = self.b.ins().sshr_imm_u(start2, 1);
+        let zero32 = self.b.ins().iconst(ir::types::I32, 0);
+        let index = self.b.ins().ushr_imm_u(index2, 1);
+        let site_code = self.b.ins().iadd_imm_s(index, 1);
+        let site_code = self.b.ins().ireduce(ir::types::I32, site_code);
+        let count = self.b.ins().iconst(I64, n as i64);
+        for (v, offset) in [
+            (serial, fl.serial),
+            (method, fl.method),
+            (literals, fl.literals),
+            (mixin, fl.mixin),
+            (receiver, fl.receiver),
+            (zero, fl.activation),
+            (key, fl.closure),
+            (zero32, fl.code),
+            (site_code, fl.site_code),
+            (bp, fl.bp),
+            (count, fl.arg_count),
+            (callee_lp, fl.lp),
+            (start, fl.ip),
+        ] {
+            self.b.ins().store(f, v, callee, offset);
+        }
+        self.b.ins().store(f, callee, self.regs, REGS_FRAME);
+        let less = self.b.ins().iadd_imm_s(room, -1);
+        self.b.ins().store(f, less, self.regs, REGS_ROOM);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(self.entry_signature, code, &[self.regs, start]);
+        let status = self.b.inst_results(call)[0];
+        self.b.ins().store(f, room, self.regs, REGS_ROOM);
+        let returned = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::Equal, status, RETURNED as i64);
+        let (on, other) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(returned, on, &[], other, &[]);
+        self.b.switch_to_block(other);
+        self.b.seal_block(other);
+        self.b.set_cold_block(other);
+        // No entry there: the code did nothing. Take the frame and its
+        // serial number back, and let the helper send.
+        let absent = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::Equal, status, NO_SUCH_ENTRY as i64);
+        let (undo, left) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(absent, undo, &[], left, &[]);
+        self.b.switch_to_block(undo);
+        self.b.seal_block(undo);
+        self.b.ins().store(f, frame, self.regs, REGS_FRAME);
+        self.b.ins().store(f, serial, serials, 0);
+        self.b.ins().jump(slow, &[]);
+        self.b.switch_to_block(left);
+        self.b.seal_block(left);
+        self.unwound(status, frame, on);
+        self.resume(own, next, on)?;
+        self.b.switch_to_block(on);
+        self.b.seal_block(on);
+        self.reload();
+        self.next(next)
+    }
+
+    /// The local an instruction names, which must be below the operands.
+    fn local(&self, opcode: u8, long: u8, b1: usize, limit: usize) -> Option<usize> {
+        let i = if opcode == long {
+            b1
+        } else {
+            (opcode & 7) as usize
+        };
+        (i < limit).then_some(i)
+    }
+
+    fn next(&mut self, next: usize) -> Option<()> {
+        let target = self.block(next)?;
+        self.b.ins().jump(target, &[]);
+        Some(())
+    }
+}
+
+/// Executable memory: regions the system maps, filled from the bottom.
+/// Code that a program change makes stale is retired with its region, and
+/// unmapped once no frame can be running in it.
+#[derive(Default)]
+struct Memory {
+    region: Option<(*mut u8, usize)>,
+    used: usize,
+    retired: Vec<(*mut u8, usize)>,
+}
+
+const REGION: usize = 4 << 20;
+
+impl Memory {
+    fn retire(&mut self) {
+        self.retired.extend(self.region.take());
+        self.used = 0;
+    }
+
+    fn release(&mut self) {
+        for (start, len) in self.retired.drain(..) {
+            // SAFETY: a region `map` answered, which nothing runs in or
+            // refers to any more (the caller's condition).
+            unsafe { libc::munmap(start.cast(), len) };
+        }
+    }
+
+    fn install(&mut self, code: &[u8]) -> Option<*const u8> {
+        let size = code.len().next_multiple_of(16);
+        if size > REGION {
+            return None;
+        }
+        if self.region.is_none_or(|(_, len)| self.used + size > len) {
+            self.region = Some((map(REGION)?, REGION));
+            self.used = 0;
+        }
+        let (start, _) = self.region?;
+        // SAFETY: `used + size` is within the region.
+        let at = unsafe { start.add(self.used) };
+        self.used += size;
+        // SAFETY: `at` is in a region mapped for this, and nothing runs
+        // these bytes until they are written and the cache is flushed.
+        unsafe {
+            writable(true);
+            core::ptr::copy_nonoverlapping(code.as_ptr(), at, code.len());
+            writable(false);
+            flush(at, code.len());
+        }
+        Some(at)
+    }
+}
+
+fn map(len: usize) -> Option<*mut u8> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let extra = libc::MAP_JIT;
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let extra = 0;
+    // SAFETY: an anonymous private mapping, checked below.
+    let p = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANON | extra,
+            -1,
+            0,
+        )
+    };
+    (p != libc::MAP_FAILED).then_some(p.cast())
+}
+
+/// On Apple silicon a thread sees its code regions either writable or
+/// executable.
+unsafe fn writable(_on: bool) {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    // SAFETY: changes this thread's view of its own MAP_JIT regions.
+    unsafe {
+        libc::pthread_jit_write_protect_np(i32::from(!_on));
+    }
+}
+
+unsafe fn flush(_at: *mut u8, _len: usize) {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        unsafe extern "C" {
+            fn sys_icache_invalidate(start: *mut core::ffi::c_void, len: usize);
+        }
+        // SAFETY: the range was just written.
+        unsafe { sys_icache_invalidate(_at.cast(), _len) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn never(_: *mut Regs, _: u64, _: u64, _: u64) -> u64 {
+        1
+    }
+
+    extern "C" fn never_learn(_: *mut Regs, _: u64) -> u64 {
+        0
+    }
+
+    extern "C" fn never_resume(_: *mut Regs, _: u64, _: u64, _: u64, _: u64) -> u64 {
+        1
+    }
+
+    fn unit(bytes: &[u8], locals: usize) -> Unit<'_> {
+        Unit {
+            bytes,
+            local_count: locals,
+            literal_count: 0,
+            common_arity: [Some(1); 32],
+            small_fast: [true; 14],
+            literal_base: 15,
+            frame: FrameLayout {
+                receiver: 0,
+                literals: 8,
+                mixin: 16,
+                bp: 24,
+                arg_count: 32,
+                lp: 40,
+                serial: 48,
+                method: 56,
+                activation: 64,
+                closure: 72,
+                code: 80,
+                site_code: 84,
+                ip: 88,
+                size: 96,
+            },
+            step: never,
+            resume: never_resume,
+            learn: never_learn,
+            epoch: 0,
+            sites: &[],
+            object: ObjectLayout {
+                header: -1,
+                size: 7,
+                slots: 15,
+                writable_mask: 31 | 3 << 5,
+                regular_mask: 31,
+                lineage_shift: 40,
+                chunk: 1 << 18,
+                cards: 128,
+                card_shift: 9,
+                array_writable_mask: 31 | 1 << 5,
+                array_mask: 31,
+                array: 3,
+                code_mask: 31,
+                closure: 13,
+                activation: 14,
+                method: 9,
+                float: 6,
+                bytes: 1,
+                string: 2,
+                closure_defining: 0,
+                closure_initial_ip: 1,
+                closure_num_args: 2,
+                closure_copied: 3,
+                activation_frame: 0,
+                activation_method: 1,
+                activation_receiver: 2,
+                activation_closure: 3,
+                activation_words: 8,
+                method_code: 7,
+                simulation_root: 1 << 9,
+                class_shift: 16,
+                id_mask: 0xff_ffff,
+                behavior_superclass: 1,
+                behavior_enclosing: 2,
+            },
+        }
+    }
+
+    fn regs(stack: &mut [u64], frame: &mut [u64]) -> Regs {
+        Regs {
+            stack: stack.as_mut_ptr(),
+            frame: frame.as_mut_ptr().cast(),
+            nil: 101,
+            truth: 103,
+            falsity: 105,
+            vm: core::ptr::null_mut(),
+            stack_limit: core::ptr::null_mut(),
+            frames_limit: core::ptr::null_mut(),
+            targets: core::ptr::null_mut(),
+            serial: core::ptr::null_mut(),
+            room: 0,
+            sp: 0,
+            alloc: core::ptr::null_mut(),
+            alloc_limit: core::ptr::null_mut(),
+            allowance: 0,
+            activation_header: 0,
+            closure_header: 0,
+            array_header: 0,
+            array_class: 0,
+            news: core::ptr::null(),
+            frames: core::ptr::null_mut(),
+            ensure: 0,
+            simulation_root: 0,
+            callback_dispatch: 0,
+            classes: core::ptr::null(),
+            megas: core::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn depths_follow_the_instructions() {
+        // push 1; push 2; +; return top
+        let u = unit(&[162, 163, 176, op::RETURN_TOP], 0);
+        assert_eq!(depths(&u), Some(vec![0, 1, 2, 1]));
+        // A pop below the locals is declined.
+        assert_eq!(depths(&unit(&[op::POP], 0)), None);
+        // A closure's body starts with what it copied.
+        let u = unit(
+            &[
+                162,
+                op::PUSH_CLOSURE,
+                1 << 4,
+                1,
+                0,
+                op::RETURN_TOP,
+                op::RETURN_TOP,
+            ],
+            0,
+        );
+        assert_eq!(
+            depths(&u),
+            Some(vec![0, 1, NO_ENTRY, NO_ENTRY, NO_ENTRY, 1, 1])
+        );
+    }
+
+    #[test]
+    fn straight_line_code_runs() {
+        let Some(mut jit) = Jit::new() else { return };
+        // local0 := 3 + 4; then (local0 < 10) leaves true on the stack; the
+        // return is the helper's, which here stops the code.
+        let code = [
+            op::PUSH_INTEGER,
+            3,
+            0,
+            op::PUSH_INTEGER,
+            4,
+            0,
+            176,
+            128,
+            120,
+            op::PUSH_INTEGER,
+            10,
+            0,
+            185,
+            op::RETURN_TOP,
+        ];
+        let c = jit.compile(&unit(&code, 1)).expect("compiles");
+        // A frame with its first local at word 2 of the stack.
+        let mut stack = [0u64; 16];
+        let mut frame = [0u64; 12];
+        frame[5] = 2;
+        let mut regs = regs(&mut stack, &mut frame);
+        (c.entry)(&mut regs, 0);
+        assert_eq!(stack[2], 7 << 1);
+        assert_eq!(stack[3], 103);
+    }
+
+    /// The instruction the helper was first called at.
+    static FIRST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    extern "C" fn noting(_: *mut Regs, ip: u64, _: u64, _: u64) -> u64 {
+        FIRST.store(ip, core::sync::atomic::Ordering::Relaxed);
+        1
+    }
+
+    /// What common send `k` of SmallIntegers `a` and `b` answers without
+    /// a send, as the interpreter computes it.
+    fn expected(k: usize, a: i64, b: i64) -> Option<i64> {
+        let n = match k {
+            2 => a.checked_mul(b)?,
+            3 if b != 0 => {
+                let q = a.checked_div(b)?;
+                if a % b != 0 && ((a < 0) != (b < 0)) {
+                    q - 1
+                } else {
+                    q
+                }
+            }
+            4 if b != 0 => {
+                let r = a.checked_rem(b)?;
+                if r != 0 && ((r < 0) != (b < 0)) {
+                    r + b
+                } else {
+                    r
+                }
+            }
+            5 if (0..=62).contains(&b) => {
+                let r = a << b;
+                if r >> b != a {
+                    return None;
+                }
+                r
+            }
+            6 if a >= 0 && (0..=63).contains(&b) => a >> b,
+            7 => a & b,
+            8 => a | b,
+            _ => return None,
+        };
+        (-(1 << 62)..1 << 62).contains(&n).then_some(n)
+    }
+
+    #[test]
+    fn small_integer_operations_agree_with_the_interpreter() {
+        let Some(mut jit) = Jit::new() else { return };
+        let most = (1i64 << 62) - 1;
+        let values = [
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            3,
+            -3,
+            7,
+            -7,
+            10,
+            61,
+            62,
+            63,
+            64,
+            -64,
+            1 << 31,
+            -(1 << 31),
+            3_037_000_499,
+            -3_037_000_500,
+            1 << 61,
+            -(1 << 61),
+            most,
+            most - 1,
+            -most,
+            -most - 1,
+        ];
+        for k in 2..=8usize {
+            // local 0, local 1, the send, and the answer returned.
+            let code = [120, 121, 176 + k as u8, op::RETURN_TOP];
+            let mut u = unit(&code, 2);
+            u.step = noting;
+            let c = jit.compile(&u).expect("compiles");
+            for a in values {
+                for b in values {
+                    let mut stack = [0u64; 16];
+                    let mut frame = [0u64; 12];
+                    frame[5] = 2;
+                    stack[2] = (a << 1) as u64;
+                    stack[3] = (b << 1) as u64;
+                    let mut regs = regs(&mut stack, &mut frame);
+                    FIRST.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+                    (c.entry)(&mut regs, 0);
+                    let at = FIRST.load(core::sync::atomic::Ordering::Relaxed);
+                    match expected(k, a, b) {
+                        // In line (a divisor of -1 is not): the frame
+                        // returns the answer to where its receiver was.
+                        Some(n) if at == u64::MAX => {
+                            assert_eq!(stack[0] as i64, n << 1, "{k}: {a} {b}");
+                        }
+                        Some(_) => assert!(matches!(k, 3 | 4) && b == -1, "{k}: {a} {b}"),
+                        // Left to the helper, the operands as they were.
+                        None => {
+                            assert_eq!(at, 2, "{k}: {a} {b}");
+                            assert_eq!(stack[4] as i64, a << 1);
+                            assert_eq!(stack[5] as i64, b << 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
