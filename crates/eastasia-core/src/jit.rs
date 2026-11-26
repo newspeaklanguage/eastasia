@@ -118,6 +118,9 @@ pub struct Regs {
     /// The first header word of a fresh String; 0 while one cannot be
     /// made in line.
     pub string_header: u64,
+    /// The first header word of a fresh Float; 0 while one cannot be
+    /// made in line.
+    pub float_header: u64,
 }
 
 /// What a megamorphic send site ran for receivers of one lineage, in the
@@ -279,6 +282,7 @@ const REGS_CALLBACK_DISPATCH: i32 = 184;
 const REGS_CLASSES: i32 = 192;
 const REGS_MEGAS: i32 = 200;
 const REGS_STRING_HEADER: i32 = 208;
+const REGS_FLOAT_HEADER: i32 = 216;
 
 /// The longest String, in bytes, that compiled code makes by itself.
 pub const MAX_NEW_BYTES: i64 = 1024;
@@ -344,6 +348,7 @@ const _: () = {
     assert!(offset_of!(Regs, classes) == REGS_CLASSES as usize);
     assert!(offset_of!(Regs, megas) == REGS_MEGAS as usize);
     assert!(offset_of!(Regs, string_header) == REGS_STRING_HEADER as usize);
+    assert!(offset_of!(Regs, float_header) == REGS_FLOAT_HEADER as usize);
     assert!(size_of::<Mega>() == 1 << MEGA_SIZE_SHIFT);
     assert!(offset_of!(Mega, key) == MEGA_KEY as usize);
     assert!(offset_of!(Mega, kind) == MEGA_KIND as usize);
@@ -475,6 +480,24 @@ pub enum Action {
     /// many elements as it takes arguments: as `Value`, the elements
     /// pushed as the arguments.
     ValueWithArguments,
+    /// An arithmetic native of a Float with a Float or a SmallInteger: a
+    /// fresh Float.
+    Float(Arithmetic),
+    /// The native `asFloat` of a SmallInteger: a fresh Float.
+    AsFloat,
+}
+
+/// The operations of [`Action::Float`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arithmetic {
+    /// `+`.
+    Add,
+    /// `-`.
+    Subtract,
+    /// `*`.
+    Multiply,
+    /// `/`.
+    Divide,
 }
 
 /// The comparisons of [`Action::Compare`].
@@ -2321,6 +2344,59 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.store_slot(result, fresh);
                 self.next(next)
             }
+            Action::Float(operation) => {
+                // IEEE 754 arithmetic: a zero divisor gives an infinity
+                // or NaN. The operand is a Float or a SmallInteger.
+                if n != 1 {
+                    return None;
+                }
+                masked(self, o.code_mask, o.float)?;
+                let other = self.load_slot(d - 1);
+                let y = self.b.declare_var(ir::types::F64);
+                let (object, small, both) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                let tag = self.b.ins().band_imm_u(other, 1);
+                self.b.ins().brif(tag, object, &[], small, &[]);
+                self.b.switch_to_block(small);
+                self.b.seal_block(small);
+                let integer = self.b.ins().sshr_imm_u(other, 1);
+                let v = self.b.ins().fcvt_from_sint(ir::types::F64, integer);
+                self.b.def_var(y, v);
+                self.b.ins().jump(both, &[]);
+                self.b.switch_to_block(object);
+                self.b.seal_block(object);
+                let its = self.b.ins().load(I64, f, other, o.header);
+                let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
+                let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
+                self.guard(float, slow);
+                let v = self.b.ins().load(ir::types::F64, f, other, o.slots);
+                self.b.def_var(y, v);
+                self.b.ins().jump(both, &[]);
+                self.b.switch_to_block(both);
+                self.b.seal_block(both);
+                let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
+                let y = self.b.use_var(y);
+                let v = match operation {
+                    Arithmetic::Add => self.b.ins().fadd(x, y),
+                    Arithmetic::Subtract => self.b.ins().fsub(x, y),
+                    Arithmetic::Multiply => self.b.ins().fmul(x, y),
+                    Arithmetic::Divide => self.b.ins().fdiv(x, y),
+                };
+                self.float(v, result, slow);
+                self.next(next)
+            }
+            Action::AsFloat => {
+                if n != 0 || header.is_some() {
+                    return None;
+                }
+                let integer = self.b.ins().sshr_imm_u(key, 1);
+                let v = self.b.ins().fcvt_from_sint(ir::types::F64, integer);
+                self.float(v, result, slow);
+                self.next(next)
+            }
             Action::Compare(comparison) => {
                 // Of two Floats: false if either is not a number.
                 if n != 1 {
@@ -2445,11 +2521,29 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.store_slot(result, fresh);
                 self.next(next)
             }
-            Action::Call { code, locals } => {
-                header?;
-                self.call(s, key, code, locals, d, next, slow)
-            }
+            Action::Call { code, locals } => self.call(s, key, code, locals, d, next, slow),
         }
+    }
+
+    /// A fresh Float of the value given, NaN made canonical, into the
+    /// operand slot `result`; to `slow`, nothing done, if one cannot be
+    /// made here.
+    fn float(&mut self, v: ir::Value, result: usize, slow: ir::Block) {
+        let o = self.u.object;
+        let f = Self::flags();
+        let first = self.reg(REGS_FLOAT_HEADER);
+        self.guard(first, slow);
+        let bytes = self.b.ins().iconst(I64, 24);
+        self.reserve(bytes, 1, slow);
+        let fresh = self.take(bytes);
+        self.b.ins().store(f, first, fresh, o.header);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().store(f, zero, fresh, o.size);
+        let nan = self.b.ins().fcmp(FloatCC::Unordered, v, v);
+        let canonical = self.b.ins().f64const(f64::NAN);
+        let v = self.b.ins().select(nan, canonical, v);
+        self.b.ins().store(f, v, fresh, o.slots);
+        self.store_slot(result, fresh);
     }
 
     /// A send in line to an ordinary method, for a receiver of the case's
@@ -3125,6 +3219,7 @@ mod tests {
             classes: core::ptr::null(),
             megas: core::ptr::null(),
             string_header: 0,
+            float_header: 0,
         }
     }
 

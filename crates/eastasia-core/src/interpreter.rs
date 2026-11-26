@@ -687,6 +687,7 @@ impl Vm {
                 classes: core::ptr::null(),
                 megas: core::ptr::null(),
                 string_header: 0,
+                float_header: 0,
             }),
             jit_host: None,
             jit_stop: None,
@@ -1945,6 +1946,16 @@ impl Vm {
                 _ => return None,
             })
         };
+        let arithmetic = |native: Option<Native>| {
+            use crate::jit::Arithmetic;
+            Some(match native? {
+                Native::FloatAdd => Arithmetic::Add,
+                Native::FloatSubtract => Arithmetic::Subtract,
+                Native::FloatMultiply => Arithmetic::Multiply,
+                Native::FloatDivide => Arithmetic::Divide,
+                _ => return None,
+            })
+        };
         let mut sites = Vec::new();
         // A megamorphic site gets a number, under which the table has
         // what it runs for the lineages it has no case for: a new one each
@@ -1997,7 +2008,7 @@ impl Vm {
                         (MethodKind::Getter, 0, false) => case.slot.map(Action::Get),
                         (MethodKind::Setter, 1, false) => case.slot.map(Action::Set),
                         (MethodKind::ReturnSelf, _, _) => Some(Action::Itself),
-                        (MethodKind::Ordinary, _, false) => {
+                        (MethodKind::Ordinary, _, _) => {
                             self.heap.method(case.method).map(|m| Action::Call {
                                 code: m.code_index() as usize,
                                 locals: case.header.local_count as usize,
@@ -2010,6 +2021,14 @@ impl Vm {
                             if case.lineage == float_lineage && comparison(native).is_some() =>
                         {
                             comparison(native).map(Action::Compare)
+                        }
+                        (MethodKind::Native, 1, false)
+                            if case.lineage == float_lineage && arithmetic(native).is_some() =>
+                        {
+                            arithmetic(native).map(Action::Float)
+                        }
+                        (MethodKind::Native, 0, true) if native == Some(Native::NumberAsFloat) => {
+                            Some(Action::AsFloat)
                         }
                         (MethodKind::Native, n, false) => match (native, n) {
                             (Some(Native::StringConcatenate), 1) => Some(Action::Concatenate),
@@ -2169,6 +2188,14 @@ impl Vm {
                 .fresh_header(
                     self.roles.get(Role::StringClass),
                     crate::object::Code::String,
+                    crate::object::VALUE,
+                )
+                .unwrap_or(0);
+            r.float_header = self
+                .heap
+                .fresh_header(
+                    self.roles.get(Role::FloatClass),
+                    crate::object::Code::Float,
                     crate::object::VALUE,
                 )
                 .unwrap_or(0);
