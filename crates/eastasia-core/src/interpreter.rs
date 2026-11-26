@@ -686,6 +686,7 @@ impl Vm {
                 callback_dispatch: 0,
                 classes: core::ptr::null(),
                 megas: core::ptr::null(),
+                string_header: 0,
             }),
             jit_host: None,
             jit_stop: None,
@@ -2011,6 +2012,11 @@ impl Vm {
                             comparison(native).map(Action::Compare)
                         }
                         (MethodKind::Native, n, false) => match (native, n) {
+                            (Some(Native::StringConcatenate), 1) => Some(Action::Concatenate),
+                            (Some(Native::ClosureNumArgs), 0) => Some(Action::NumArgs),
+                            (Some(Native::ClosureValueWithArguments), 1) => {
+                                Some(Action::ValueWithArguments)
+                            }
                             (Some(Native::ClassBasicNew), 0) => Some(Action::New),
                             (Some(Native::IndexedNew), 1) => Some(Action::NewArray),
                             (Some(Native::IndexedAt), 1) => Some(Action::At),
@@ -2158,6 +2164,14 @@ impl Vm {
             );
             r.closure_header = header(&self.heap, Role::ClosureClass, crate::object::Code::Closure);
             r.array_header = header(&self.heap, Role::ArrayClass, crate::object::Code::Array);
+            r.string_header = self
+                .heap
+                .fresh_header(
+                    self.roles.get(Role::StringClass),
+                    crate::object::Code::String,
+                    crate::object::VALUE,
+                )
+                .unwrap_or(0);
             r.array_class = array.to_bits();
             r.news = self.jit_news.as_ptr();
             self.jit_fresh = !self.heap.lineages_stale();

@@ -115,6 +115,9 @@ pub struct Regs {
     /// What megamorphic sites have run ([`Mega`]), [`MEGAS`] entries,
     /// found by [`mega_index`].
     pub megas: *const Mega,
+    /// The first header word of a fresh String; 0 while one cannot be
+    /// made in line.
+    pub string_header: u64,
 }
 
 /// What a megamorphic send site ran for receivers of one lineage, in the
@@ -275,6 +278,27 @@ const REGS_SIMULATION_ROOT: i32 = 176;
 const REGS_CALLBACK_DISPATCH: i32 = 184;
 const REGS_CLASSES: i32 = 192;
 const REGS_MEGAS: i32 = 200;
+const REGS_STRING_HEADER: i32 = 208;
+
+/// The longest String, in bytes, that compiled code makes by itself.
+pub const MAX_NEW_BYTES: i64 = 1024;
+
+/// What compiled code calls to fill a fresh String of `la + lb` bytes at
+/// `to` with the `la` bytes at `a` and then the `lb` bytes at `b`; the
+/// rest of its last word is zero, as in every String.
+extern "C" fn join(to: *mut u8, a: *const u8, la: u64, b: *const u8, lb: u64) -> u64 {
+    let (la, lb) = (la as usize, lb as usize);
+    let total = la + lb;
+    // SAFETY: the compiled code allocated the words that hold `total`
+    // bytes at `to`, and `a` and `b` are the bytes of two Strings of
+    // these sizes, which the fresh one is not.
+    unsafe {
+        core::ptr::copy_nonoverlapping(a, to, la);
+        core::ptr::copy_nonoverlapping(b, to.add(la), lb);
+        core::ptr::write_bytes(to.add(total), 0, total.next_multiple_of(8) - total);
+    }
+    0
+}
 const MEGA_SIZE_SHIFT: i64 = 5;
 const MEGA_KEY: i32 = 0;
 const MEGA_KIND: i32 = 8;
@@ -319,6 +343,7 @@ const _: () = {
     assert!(offset_of!(Regs, callback_dispatch) == REGS_CALLBACK_DISPATCH as usize);
     assert!(offset_of!(Regs, classes) == REGS_CLASSES as usize);
     assert!(offset_of!(Regs, megas) == REGS_MEGAS as usize);
+    assert!(offset_of!(Regs, string_header) == REGS_STRING_HEADER as usize);
     assert!(size_of::<Mega>() == 1 << MEGA_SIZE_SHIFT);
     assert!(offset_of!(Mega, key) == MEGA_KEY as usize);
     assert!(offset_of!(Mega, kind) == MEGA_KIND as usize);
@@ -442,6 +467,14 @@ pub enum Action {
     Rem,
     /// A comparison native of a Float with another.
     Compare(Comparison),
+    /// The native `,` of a String with another: a fresh String.
+    Concatenate,
+    /// The native `numArgs` of a closure.
+    NumArgs,
+    /// The native `valueWithArguments:` of a closure with an Array of as
+    /// many elements as it takes arguments: as `Value`, the elements
+    /// pushed as the arguments.
+    ValueWithArguments,
 }
 
 /// The comparisons of [`Action::Compare`].
@@ -2246,6 +2279,48 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.store_slot(result, v);
                 self.next(next)
             }
+            Action::Concatenate => {
+                if n != 1 {
+                    return None;
+                }
+                masked(self, o.code_mask, o.string)?;
+                let other = self.load_slot(d - 1);
+                let tag = self.b.ins().band_imm_u(other, 1);
+                self.guard(tag, slow);
+                let its = self.b.ins().load(I64, f, other, o.header);
+                let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
+                let string = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.string as i64);
+                self.guard(string, slow);
+                let first = self.reg(REGS_STRING_HEADER);
+                self.guard(first, slow);
+                let la = self.b.ins().load(ir::types::I32, f, key, o.size);
+                let la = self.b.ins().uextend(I64, la);
+                let lb = self.b.ins().load(ir::types::I32, f, other, o.size);
+                let lb = self.b.ins().uextend(I64, lb);
+                let total = self.b.ins().iadd(la, lb);
+                let short =
+                    self.b
+                        .ins()
+                        .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, total, MAX_NEW_BYTES);
+                self.guard(short, slow);
+                let padded = self.b.ins().iadd_imm_s(total, 7);
+                let padded = self.b.ins().band_imm_s(padded, -8);
+                let bytes = self.b.ins().iadd_imm_s(padded, 16);
+                self.reserve(bytes, 1, slow);
+                let fresh = self.take(bytes);
+                self.b.ins().store(f, first, fresh, o.header);
+                self.b.ins().store(f, total, fresh, o.size);
+                let slots = i64::from(o.slots);
+                let to = self.b.ins().iadd_imm_s(fresh, slots);
+                let a = self.b.ins().iadd_imm_s(key, slots);
+                let b = self.b.ins().iadd_imm_s(other, slots);
+                let join = self.b.ins().iconst(I64, join as *const () as usize as i64);
+                self.b
+                    .ins()
+                    .call_indirect(self.resume_signature, join, &[to, a, la, b, lb]);
+                self.store_slot(result, fresh);
+                self.next(next)
+            }
             Action::Compare(comparison) => {
                 // Of two Floats: false if either is not a number.
                 if n != 1 {
@@ -2277,7 +2352,27 @@ impl<'a, 'u> Emitter<'a, 'u> {
             }
             Action::Value => {
                 let header = header?;
-                self.value(s, key, header, d, next, slow)
+                if !s.ordinary {
+                    return None;
+                }
+                self.value(s, key, header, d, next, slow, false)
+            }
+            Action::ValueWithArguments => {
+                let header = header?;
+                if n != 1 {
+                    return None;
+                }
+                self.value(s, key, header, d, next, slow, true)
+            }
+            Action::NumArgs => {
+                if n != 0 {
+                    return None;
+                }
+                masked(self, o.code_mask, o.closure)?;
+                let offset = o.slots + 8 * o.closure_num_args as i32;
+                let v = self.b.ins().load(I64, f, key, offset);
+                self.store_slot(result, v);
+                self.next(next)
             }
             Action::New => {
                 // The receiver is a class. One the table has: an object
@@ -2573,6 +2668,13 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// pushed as the interpreter would push it (the values it copied are
     /// its first locals) and the method's code is called at the closure's
     /// body. Otherwise to `slow`.
+    ///
+    /// With `spread`, the send is `valueWithArguments:`: its one operand
+    /// is an Array, whose elements are the arguments. The closure goes
+    /// where the send's answer will (it is already there if the send has
+    /// its receiver on the stack) and the elements above it, which is the
+    /// stack as the interpreter leaves it for the closure's frame.
+    #[allow(clippy::too_many_arguments)]
     fn value(
         &mut self,
         s: &Site,
@@ -2581,13 +2683,14 @@ impl<'a, 'u> Emitter<'a, 'u> {
         d: usize,
         next: usize,
         slow: ir::Block,
+        spread: bool,
     ) -> Option<()> {
         let (o, fl) = (self.u.object, self.u.frame);
         let f = Self::flags();
         let n = s.args;
-        if !s.ordinary {
-            return None;
-        }
+        // Where the closure is when its frame runs, which is where the
+        // answer goes; and the operands the send found above it.
+        let below = if s.ordinary { d - n - 1 } else { d - n };
         let word = |i: usize| o.slots + 8 * i as i32;
         let is = |e: &mut Self, header: ir::Value, code: u64| {
             let bits = e.b.ins().band_imm_u(header, o.code_mask as i64);
@@ -2603,11 +2706,28 @@ impl<'a, 'u> Emitter<'a, 'u> {
         // A closure of this many arguments.
         is(self, header, o.closure);
         let arity = self.b.ins().load(I64, f, key, word(o.closure_num_args));
-        let same = self
-            .b
-            .ins()
-            .icmp_imm_u(IntCC::Equal, arity, (n as i64) << 1);
-        self.guard(same, slow);
+        // The arguments: the operands, or the elements of the Array that
+        // is the operand. Their count, and eight times it.
+        let array = self.load_slot(d - 1);
+        let (count, args8) = if spread {
+            object(self, array, o.array);
+            let size = self.b.ins().load(ir::types::I32, f, array, o.size);
+            let size = self.b.ins().uextend(I64, size);
+            let twice = self.b.ins().ishl_imm_u(size, 1);
+            let same = self.b.ins().icmp(IntCC::Equal, arity, twice);
+            self.guard(same, slow);
+            (size, self.b.ins().ishl_imm_u(size, 3))
+        } else {
+            let same = self
+                .b
+                .ins()
+                .icmp_imm_u(IntCC::Equal, arity, (n as i64) << 1);
+            self.guard(same, slow);
+            (
+                self.b.ins().iconst(I64, n as i64),
+                self.b.ins().iconst(I64, 8 * n as i64),
+            )
+        };
         // Made by an activation of a method that is compiled.
         let defining = self.b.ins().load(I64, f, key, word(o.closure_defining));
         object(self, defining, o.activation);
@@ -2649,7 +2769,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
             .icmp(IntCC::UnsignedLessThanOrEqual, copied, need);
         self.guard(fits, slow);
         let base = self.b.use_var(self.base);
-        let locals = self.b.ins().iadd_imm_s(base, 8 * d as i64);
+        let first = self.b.ins().iadd_imm_s(base, 8 * (below + 1) as i64);
+        let locals = self.b.ins().iadd(first, args8);
         let need8 = self.b.ins().ishl_imm_u(need, 3);
         let top = self.b.ins().iadd(locals, need8);
         let limit = self.reg(REGS_STACK_LIMIT);
@@ -2662,33 +2783,14 @@ impl<'a, 'u> Emitter<'a, 'u> {
         // entry where the closure's body starts (below).
         let next_ip = self.b.ins().iconst(I64, next as i64);
         self.b.ins().store(f, next_ip, frame, fl.ip);
+        if spread {
+            self.store_slot(below, key);
+            self.copy(array, o.slots, first, args8);
+        }
         // The copied values, onto the stack.
         let copied8 = self.b.ins().ishl_imm_u(copied, 3);
-        let (head, body, done) = (
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-        );
-        let at = self.b.declare_var(I64);
+        self.copy(key, word(o.closure_copied), locals, copied8);
         let zero = self.b.ins().iconst(I64, 0);
-        self.b.def_var(at, zero);
-        self.b.ins().jump(head, &[]);
-        self.b.switch_to_block(head);
-        let i = self.b.use_var(at);
-        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i, copied8);
-        self.b.ins().brif(more, body, &[], done, &[]);
-        self.b.switch_to_block(body);
-        self.b.seal_block(body);
-        let from = self.b.ins().iadd(key, i);
-        let v = self.b.ins().load(I64, f, from, word(o.closure_copied));
-        let to = self.b.ins().iadd(locals, i);
-        self.b.ins().store(f, v, to, 0);
-        let after = self.b.ins().iadd_imm_s(i, 8);
-        self.b.def_var(at, after);
-        self.b.ins().jump(head, &[]);
-        self.b.seal_block(head);
-        self.b.switch_to_block(done);
-        self.b.seal_block(done);
         self.max_depth = self.max_depth.max(d + 1);
         let serials = self.reg(REGS_SERIAL);
         let serial = self.b.ins().load(I64, f, serials, 0);
@@ -2696,8 +2798,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.ins().store(f, after, serials, 0);
         let lp = self.b.ins().load(I64, f, frame, fl.lp);
         let own = self.b.ins().load(I64, f, frame, fl.serial);
-        let bp = self.b.ins().iadd_imm_s(lp, (d - n - 1) as i64);
-        let callee_lp = self.b.ins().iadd_imm_s(lp, d as i64);
+        let bp = self.b.ins().iadd_imm_s(lp, below as i64);
+        let callee_lp = self.b.ins().iadd_imm_s(lp, (below + 1) as i64);
+        let callee_lp = self.b.ins().iadd(callee_lp, count);
         let literals = self.b.ins().load(I64, f, target, TARGET_LITERALS as i32);
         let mixin = self.b.ins().load(I64, f, target, TARGET_MIXIN as i32);
         let start2 = self.b.ins().load(I64, f, key, word(o.closure_initial_ip));
@@ -2706,7 +2809,6 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let index = self.b.ins().ushr_imm_u(index2, 1);
         let site_code = self.b.ins().iadd_imm_s(index, 1);
         let site_code = self.b.ins().ireduce(ir::types::I32, site_code);
-        let count = self.b.ins().iconst(I64, n as i64);
         for (v, offset) in [
             (serial, fl.serial),
             (method, fl.method),
@@ -2754,6 +2856,13 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.seal_block(undo);
         self.b.ins().store(f, frame, self.regs, REGS_FRAME);
         self.b.ins().store(f, serial, serials, 0);
+        if spread {
+            // The operands as the send found them.
+            if !s.ordinary {
+                self.store_slot(below, array);
+            }
+            self.store_slot(d - 1, array);
+        }
         self.b.ins().jump(slow, &[]);
         self.b.switch_to_block(left);
         self.b.seal_block(left);
@@ -2763,6 +2872,36 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.seal_block(on);
         self.reload();
         self.next(next)
+    }
+
+    /// Copies `bytes` bytes of words from `offset` past `from` to `to`.
+    fn copy(&mut self, from: ir::Value, offset: i32, to: ir::Value, bytes: ir::Value) {
+        let f = Self::flags();
+        let (head, body, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let at = self.b.declare_var(I64);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.def_var(at, zero);
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(head);
+        let i = self.b.use_var(at);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i, bytes);
+        self.b.ins().brif(more, body, &[], done, &[]);
+        self.b.switch_to_block(body);
+        self.b.seal_block(body);
+        let source = self.b.ins().iadd(from, i);
+        let v = self.b.ins().load(I64, f, source, offset);
+        let target = self.b.ins().iadd(to, i);
+        self.b.ins().store(f, v, target, 0);
+        let after = self.b.ins().iadd_imm_s(i, 8);
+        self.b.def_var(at, after);
+        self.b.ins().jump(head, &[]);
+        self.b.seal_block(head);
+        self.b.switch_to_block(done);
+        self.b.seal_block(done);
     }
 
     /// The local an instruction names, which must be below the operands.
@@ -2985,6 +3124,7 @@ mod tests {
             callback_dispatch: 0,
             classes: core::ptr::null(),
             megas: core::ptr::null(),
+            string_header: 0,
         }
     }
 
