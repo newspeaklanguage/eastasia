@@ -1816,6 +1816,65 @@ impl Heap {
         })
     }
 
+    /// The lineages for which what was looked up may be wrong once the
+    /// objects `olds` are forwarded to others (a commit), in ascending
+    /// order: those with a mixin in their chain that is **touched**. A
+    /// mixin is touched if it is one of `olds`, or a field of it is, or
+    /// one of its methods or a field of one (so not a literal, which
+    /// code reads when it runs), or if the mixin enclosing it is touched:
+    /// sends to an implicit receiver look there.
+    ///
+    /// A lineage whose mixin is itself replaced is among them, though
+    /// its classes then get another lineage and nothing has it.
+    pub(crate) fn lineages_touched(&self, olds: &HashSet<u64>) -> Vec<u32> {
+        let hit = |v: &Value| v.as_reference().is_some_and(|r| olds.contains(&r));
+        let fields = |v: Value| self.start(v).map_or(&[][..], |o| self.contents(o));
+        let direct = |mixin: Value| {
+            hit(&mixin)
+                || fields(mixin).iter().any(hit)
+                || self
+                    .mixin(mixin)
+                    .and_then(|m| self.array_elements(m.methods()))
+                    .is_some_and(|methods| {
+                        methods.iter().any(|m| {
+                            hit(m) || (self.method(*m).is_some() && fields(*m).iter().any(hit))
+                        })
+                    })
+        };
+        let mut known: HashMap<u64, bool> = HashMap::new();
+        let mut touched = |mixin: Value| {
+            let mut path = Vec::new();
+            let mut m = mixin;
+            let answer = loop {
+                let Some(r) = m.as_reference() else {
+                    break false;
+                };
+                if let Some(&k) = known.get(&r) {
+                    break k;
+                }
+                path.push(r);
+                if direct(m) {
+                    break true;
+                }
+                match self.mixin(m) {
+                    Some(x) if path.len() < 1 << 12 => m = x.enclosing_mixin(),
+                    _ => break false,
+                }
+            };
+            for r in path {
+                known.insert(r, answer);
+            }
+            answer
+        };
+        let mut ids = Vec::new();
+        for (id, chain) in self.lineages.chains() {
+            if chain.iter().any(|&m| touched(m)) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     /// The mixins of lineage `id`, a class's own first.
     pub fn lineage_chain(&self, id: u32) -> &[Value] {
         self.lineages.chain(id)

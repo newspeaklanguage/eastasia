@@ -535,6 +535,12 @@ pub struct Vm {
     /// The compiled methods; a code table entry's `jit` is one more than
     /// its index here.
     jit_codes: Vec<crate::jit::Compiled>,
+    /// For each of `jit_codes`: the index of its method's code, the
+    /// lineages its sends in line rely on (sorted), and whether it still
+    /// holds: a commit that changes one of those lineages ends that.
+    jit_about: Vec<(usize, Vec<u32>, bool)>,
+    /// Advanced whenever any compiled code is discarded.
+    jit_changes: u64,
     /// For each entry of the code table, what a send in line needs of its
     /// method while it is compiled.
     jit_targets: Vec<crate::jit::Target>,
@@ -660,6 +666,8 @@ impl Vm {
             jit_threshold: 0,
             jit: None,
             jit_codes: Vec::new(),
+            jit_about: Vec::new(),
+            jit_changes: 0,
             jit_targets: Vec::new(),
             jit_profile: None,
             jit_regs: alloc::boxed::Box::new(crate::jit::Regs {
@@ -720,6 +728,56 @@ impl Vm {
         self.flush_lookup_cache();
     }
 
+    /// After a commit that changed what the lineages `touched` (sorted)
+    /// answer and nothing else: forgets what was learned and compiled for
+    /// them, and keeps the rest. The lookup cache goes whole; it is cheap
+    /// to fill.
+    fn lineages_changed(&mut self, touched: &[u32]) {
+        let gone = |id: u32| touched.binary_search(&id).is_ok();
+        let epoch = self.feedback_epoch;
+        for entry in &mut self.heap.codes {
+            if let Some(feedback) = &mut entry.feedback
+                && feedback.epoch == epoch
+            {
+                feedback.forget(gone);
+            }
+        }
+        self.jit_causes[0].0 += 1;
+        self.jit_megas.fill(crate::jit::Mega::NONE);
+        let mut any = false;
+        for i in 0..self.jit_about.len() {
+            let (index, deps, valid) = &mut self.jit_about[i];
+            if !*valid || !deps.iter().any(|&d| gone(d)) {
+                continue;
+            }
+            *valid = false;
+            any = true;
+            self.jit_causes[0].1 += 1;
+            let entry = &mut self.heap.codes[*index];
+            if entry.jit == i as i64 + 1 {
+                entry.jit = 0;
+                (entry.stale, entry.misses, entry.recompiles) = (false, 0, 0);
+                self.jit_targets[*index] = crate::jit::Target::NONE;
+            }
+        }
+        if any {
+            self.jit_changes += 1;
+        }
+        // Objects were forwarded: what a site noted for a class is void.
+        self.moves = self.moves.wrapping_add(1);
+        self.flush_lookup_cache();
+    }
+
+    /// Whether the compiled code that was given `token` when it was
+    /// compiled still holds.
+    fn jit_current(&self, token: u64) -> bool {
+        token >> 32 == self.jit_epoch
+            && self
+                .jit_about
+                .get(token as u32 as usize)
+                .is_some_and(|a| a.2)
+    }
+
     /// Whether a change to the method or mixin `v` may be one that
     /// something looked up, learned or compiled depends on. It is not
     /// while `v` is being built: unfrozen, and
@@ -750,6 +808,17 @@ impl Vm {
             }
             _ => true,
         }
+    }
+
+    /// Brings the lineages in headers up to date. A lineage is its chain
+    /// of mixins, whichever classes have it, so what was looked up,
+    /// learned or compiled for a lineage stays right; only what is kept
+    /// by class goes (the headers of fresh objects).
+    fn lineages_refreshed(&mut self) {
+        self.heap.refresh_lineages();
+        self.jit_causes[1].0 += 1;
+        self.small_lineage = UNKNOWN_LINEAGE;
+        self.jit_fresh = false;
     }
 
     fn flush_lookup_cache(&mut self) {
@@ -1866,7 +1935,9 @@ impl Vm {
             return;
         }
         self.jit_epoch += 1;
+        self.jit_changes += 1;
         self.jit_codes.clear();
+        self.jit_about.clear();
         self.jit_targets.fill(crate::jit::Target::NONE);
         if let Some(jit) = &mut self.jit {
             jit.retire();
@@ -1905,7 +1976,7 @@ impl Vm {
             let compiled = self.compile(method, index);
             let entry = &mut self.heap.codes[index];
             match compiled {
-                Some(c) => self.jit_install(method, index, c),
+                Some((c, deps)) => self.jit_install(method, index, c, deps),
                 None => {
                     entry.jit = -1;
                     return None;
@@ -1923,7 +1994,13 @@ impl Vm {
 
     /// Makes `c` the compiled code of `method`, whose code has index
     /// `index`.
-    fn jit_install(&mut self, method: Value, index: usize, c: crate::jit::Compiled) {
+    fn jit_install(
+        &mut self,
+        method: Value,
+        index: usize,
+        c: crate::jit::Compiled,
+        deps: Vec<u32>,
+    ) {
         let target = crate::jit::Target {
             code: c.entry as usize,
             method: method.to_bits(),
@@ -1932,6 +2009,7 @@ impl Vm {
             need: c.max_depth as u64,
         };
         self.jit_codes.push(c);
+        self.jit_about.push((index, deps, true));
         let entry = &mut self.heap.codes[index];
         entry.jit = self.jit_codes.len() as i64;
         (entry.stale, entry.misses) = (false, 0);
@@ -1943,7 +2021,10 @@ impl Vm {
         self.jit_reload_target(index);
     }
 
-    fn compile(&mut self, method: Value, index: usize) -> Option<crate::jit::Compiled> {
+    /// Compiles `method`, whose code has index `index`: the code, and the
+    /// lineages it relies on (what each answers to the sends compiled in
+    /// line, and SmallInteger's for arithmetic), sorted.
+    fn compile(&mut self, method: Value, index: usize) -> Option<(crate::jit::Compiled, Vec<u32>)> {
         let (bytes, header, literals) = {
             let m = self.heap.method(method)?;
             (m.bytecode().clone(), m.header(), m.literals())
@@ -2003,6 +2084,7 @@ impl Vm {
             })
         };
         let mut sites = Vec::new();
+        let mut deps = alloc::vec![small_lineage, float_lineage];
         // A megamorphic site gets a number, under which the table has
         // what it runs for the lineages it has no case for: a new one each
         // time, so that nothing noted for code compiled before is found.
@@ -2031,6 +2113,10 @@ impl Vm {
                 let args = site.args as usize;
                 let mut cases = Vec::new();
                 for case in &site.cases[..site.n as usize] {
+                    deps.push(case.lineage);
+                    if let How::Enclosing(levels) = case.how {
+                        deps.extend_from_slice(&levels.lineages[..levels.n as usize]);
+                    }
                     let small = case.lineage == small_lineage;
                     let id = |l: u32| l != 0 && l <= crate::object::raw::MAX_ID;
                     // A send that runs with an enclosing object: the way
@@ -2166,9 +2252,11 @@ impl Vm {
             step: jit_step,
             resume: jit_resume,
             learn: jit_learn,
-            epoch: self.jit_epoch,
+            epoch: self.jit_epoch << 32 | self.jit_codes.len() as u64,
         };
-        self.jit.as_mut()?.compile(&unit)
+        deps.sort_unstable();
+        deps.dedup();
+        self.jit.as_mut()?.compile(&unit).map(|c| (c, deps))
     }
 
     /// Fills what compiled code reads, with room on the stack for `room`
@@ -2437,7 +2525,7 @@ impl Vm {
         self.jit_take_window();
         if self.jit_stop.is_some()
             || self.jit_host.is_none()
-            || self.jit_epoch != epoch
+            || !self.jit_current(epoch)
             || self.heap.lineages_stale()
             || self.heap.lineage_releases != self.jit_releases
             || self.heap.allocation_counter() >= self.safepoint_at
@@ -2592,7 +2680,7 @@ impl Vm {
         // SAFETY: the compiled code wrote the operands up to `depth`, within
         // the capacity `jit_publish` reserved for its greatest depth.
         unsafe { self.stack.set_len(lp + depth) };
-        let epoch = self.jit_epoch;
+        let epoch = self.jit_changes;
         // A send takes the loop's fast path, which knows the site; any
         // other instruction is `step`'s at once.
         let opcode = {
@@ -2615,7 +2703,7 @@ impl Vm {
         } else {
             self.step(host)
         };
-        let refreshed = sender != 0 && self.jit_epoch == epoch && self.jit_refresh(sender - 1);
+        let refreshed = sender != 0 && self.jit_changes == epoch && self.jit_refresh(sender - 1);
         match ran {
             Ok(Step::Continue) => {}
             Ok(Step::Done(done)) => {
@@ -2635,7 +2723,7 @@ impl Vm {
         loop {
             // What the loop checks before every instruction: leave it to
             // the loop when any of it is due.
-            if self.jit_epoch != epoch
+            if self.jit_changes != epoch
                 || self.heap.lineages_stale()
                 || self.heap.lineage_releases != self.jit_releases
                 || self.heap.allocation_counter() >= self.safepoint_at
@@ -3113,10 +3201,10 @@ impl Vm {
             return false;
         };
         let method = Value::from_bits(t.method);
-        let Some(c) = self.compile(method, index) else {
+        let Some((c, deps)) = self.compile(method, index) else {
             return false;
         };
-        self.jit_install(method, index, c);
+        self.jit_install(method, index, c, deps);
         self.jit_recompiles += 1;
         true
     }
@@ -3163,8 +3251,7 @@ impl Vm {
         let at = self.sending_at.take();
         // Headers must say what the classes now are.
         if self.heap.lineages_stale() {
-            self.heap.refresh_lineages();
-            self.program_changed(1);
+            self.lineages_refreshed();
         }
         let hit = match self.cached(rule, selector, receiver, mixin) {
             Some(e) => {
@@ -5412,6 +5499,16 @@ impl Vm {
             .map(|(o, n)| (o.as_reference().expect("checked"), *n))
             .collect();
         map.extend(moved);
+        // What the change makes wrong, read before anything is forwarded.
+        let touched = self.heap.lineages_touched(&map.keys().copied().collect());
+        // The lineages the compiler assumes of every method: if one of
+        // them is touched, everything goes.
+        let small = self.roles.get(Role::SmallIntegerClass);
+        let float = self.roles.get(Role::FloatClass);
+        let basic = [
+            self.heap.class_lineage(small),
+            self.heap.class_lineage(float),
+        ];
         if !map.is_empty() {
             let forward = |v: Value| match v.as_reference() {
                 Some(i) => map.get(&i).copied().unwrap_or(v),
@@ -5489,7 +5586,11 @@ impl Vm {
             }
         }
         self.program_version += 1;
-        self.program_changed(0);
+        if basic.iter().any(|b| touched.binary_search(b).is_ok()) {
+            self.program_changed(0);
+        } else {
+            self.lineages_changed(&touched);
+        }
         Ok(())
     }
 

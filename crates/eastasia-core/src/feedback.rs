@@ -301,6 +301,29 @@ impl Feedback {
         }
     }
 
+    /// Forgets the cases that name a lineage that `gone` says is one a
+    /// change to the program made wrong.
+    pub(crate) fn forget(&mut self, gone: impl Fn(u32) -> bool) {
+        for site in &mut self.sites {
+            let mut kept = 0;
+            for i in 0..site.n as usize {
+                let case = site.cases[i];
+                let levels_gone = match case.how {
+                    How::Enclosing(l) => l.lineages[..l.n as usize].iter().any(|&x| gone(x)),
+                    _ => false,
+                };
+                if !gone(case.lineage) && !levels_gone {
+                    site.cases[kept] = case;
+                    kept += 1;
+                }
+            }
+            for case in &mut site.cases[kept..] {
+                case.lineage = NO_LINEAGE;
+            }
+            site.n = kept as u8;
+        }
+    }
+
     /// The number of sends that recorded no case, one, several, and more
     /// than fit.
     pub(crate) fn census(&self) -> [usize; 4] {

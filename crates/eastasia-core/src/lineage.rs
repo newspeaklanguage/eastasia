@@ -70,6 +70,14 @@ impl Lineages {
         self.chains.iter().flatten().copied()
     }
 
+    /// Every lineage's id and chain (empty for an id that is free).
+    pub(crate) fn chains(&self) -> impl Iterator<Item = (u32, &[Value])> + '_ {
+        self.chains
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i as u32 + 1, c.as_slice()))
+    }
+
     /// The number of lineages.
     pub fn len(&self) -> usize {
         self.chains.len() - self.free.len() - self.limbo.len()
