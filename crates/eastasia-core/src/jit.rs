@@ -18,13 +18,13 @@
 //! which carries on at the frame's instruction.
 //!
 //! In registers: pushes, pops, stores to locals, literals, branches on
-//! booleans, returns, and the common sends of two SmallIntegers, behind
-//! tag and overflow tests. On the frame: every other instruction. Where a
-//! send site has seen a lineage, the code does there what the send ran:
-//! the slot of an accessor is read or written, a native is done in line,
-//! or the frame of an ordinary method is pushed, exactly the
-//! interpreter's, and the method's code called, which pops the frame when
-//! it returns ([`RETURNED`]). Everything else calls [`Step`], the
+//! booleans, returns, the common sends of two SmallIntegers, behind tag
+//! and overflow tests, and, where a send site has seen a lineage, what
+//! the send ran if that needs no frame: the slot of an accessor is read
+//! or written, a native is done in line. On the frame: a send that ran an
+//! ordinary method or a closure, whose frame is pushed, exactly the
+//! interpreter's, and whose code is called, which pops the frame when it
+//! returns ([`RETURNED`]); and every other instruction, which calls [`Step`], the
 //! runtime's one helper, which runs that instruction as the interpreter
 //! would and then runs compiled callees natively. The helper answers
 //! whether the compiled code may go on at the instruction it expects; if
@@ -498,6 +498,17 @@ pub enum Action {
     AsFloat,
 }
 
+impl Action {
+    /// Whether the action happens on the frame: it pushes a frame and
+    /// calls code. The others answer from the send's operands.
+    pub fn on_frame(self) -> bool {
+        matches!(
+            self,
+            Action::Call { .. } | Action::Value | Action::ValueWithArguments
+        )
+    }
+}
+
 /// The operations of [`Action::Float`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arithmetic {
@@ -929,6 +940,22 @@ impl Jit {
     }
 }
 
+/// A send being generated ([`Op::Send`], or the slow side of
+/// [`Op::Small`]).
+#[derive(Clone, Copy)]
+struct Sending {
+    /// The block of the graph it is in.
+    block: usize,
+    /// Its node, whose state is the frame before the send.
+    node: usize,
+    /// Where its answer goes, as a parameter, when it is computed without
+    /// the frame.
+    done: ir::Block,
+    /// Where the send goes once the frame is written, if what it then
+    /// tries in line cannot be done: the helper.
+    framed: ir::Block,
+}
+
 struct Emitter<'a, 'u> {
     b: FunctionBuilder<'a>,
     u: &'u Unit<'u>,
@@ -947,6 +974,8 @@ struct Emitter<'a, 'u> {
     values: Vec<Option<ir::Value>>,
     /// The slots the block being generated was given.
     params: Vec<Option<ir::Value>>,
+    /// The send being generated.
+    send: Option<Sending>,
     regs: ir::Value,
     /// The address of the frame's first local.
     base: Variable,
@@ -1019,6 +1048,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
             mains,
             values: vec![None; graph.nodes.len()],
             params: Vec::new(),
+            send: None,
             regs,
             base,
             args,
@@ -1165,6 +1195,82 @@ impl<'a, 'u> Emitter<'a, 'u> {
         Some(())
     }
 
+    /// Slot `k` of the frame before the send being generated.
+    fn operand(&mut self, k: usize) -> Option<ir::Value> {
+        let send = self.send?;
+        let state = self.graph.nodes[send.node].state.as_ref()?;
+        self.val(*state.slots.get(k)?)
+    }
+
+    /// The send being generated answers `v`, and has not touched the
+    /// frame. Ends the block.
+    fn answer(&mut self, v: ir::Value) -> Option<()> {
+        let send = self.send?;
+        self.b.ins().jump(send.done, &[v.into()]);
+        Some(())
+    }
+
+    /// The send being generated goes on on the frame: writes to the frame
+    /// what it does not hold yet. Answers where to go from there if what
+    /// is tried next cannot be done: no value in a register is needed
+    /// there, so none is kept across a call for it.
+    fn frame(&mut self) -> Option<ir::Block> {
+        let send = self.send?;
+        let graph = self.graph;
+        let state = graph.nodes[send.node].state.as_ref()?;
+        self.flush(&graph.blocks[send.block], state)?;
+        Some(send.framed)
+    }
+
+    /// The send of node `id` in block `index`, whose answer `done` takes:
+    /// what the site's feedback says the send does, if it says anything;
+    /// else the helper, on the frame. Then the block goes on at `next`
+    /// with the answer.
+    fn send(&mut self, index: usize, id: usize, done: ir::Block, next: usize) -> Option<()> {
+        let (u, graph) = (self.u, self.graph);
+        let block = &graph.blocks[index];
+        let state = graph.nodes[id].state.as_ref()?;
+        let (ip, d) = (state.ip, state.slots.len());
+        match u.sites.binary_search_by_key(&ip, |c| c.ip) {
+            Ok(k) => {
+                let framed = self.b.create_block();
+                self.send = Some(Sending {
+                    block: index,
+                    node: id,
+                    done,
+                    framed,
+                });
+                self.site(&u.sites[k], d, next)?;
+                self.send = None;
+                self.b.switch_to_block(framed);
+                self.b.set_cold_block(framed);
+                self.step(ip, d, Some(next))?;
+            }
+            Err(_) => {
+                self.b.set_cold_block(self.b.current_block()?);
+                self.flush(block, state)?;
+                self.step(ip, d, Some(next))?;
+            }
+        }
+        // The node is its block's last, and the block goes on at the next
+        // instruction: with the answer, where one is computed here.
+        self.b.switch_to_block(done);
+        match block.end {
+            End::Jump(t) if t == next => {
+                self.values[id] = Some(self.b.block_params(done)[0]);
+                let (on, args) = self.pass(next, &block.out)?;
+                self.b.ins().jump(on, &args);
+            }
+            // Nothing answers here.
+            End::Framed(t) if t == next => {
+                self.b.set_cold_block(done);
+                self.b.ins().jump(self.leave, &[]);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     /// What the block at `target` takes of the slots `out`.
     fn pass(&self, target: usize, out: &[Value]) -> Option<(ir::Block, Vec<ir::BlockArg>)> {
         let graph = self.graph;
@@ -1184,6 +1290,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let block = &graph.blocks[index];
         let (stub, main) = (self.block(block.ip)?, self.mains[index]);
         self.b.switch_to_block(stub);
+        if !graph.warm[block.ip] {
+            self.b.set_cold_block(stub);
+        }
         let mut args: Vec<ir::BlockArg> = Vec::new();
         for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
             args.push(self.load_slot(k).into());
@@ -1233,31 +1342,23 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     self.b.ins().load(I64, Self::flags(), args, -(8 * p as i32))
                 }
                 Op::Small { k, x, y } => {
-                    let state = node.state.as_ref()?;
-                    let (ip, d) = (state.ip, state.slots.len());
-                    let next = ip + 1;
+                    let next = node.state.as_ref()?.ip + 1;
                     let (x, y) = (self.val(x)?, self.val(y)?);
-                    let slow = self.b.create_block();
+                    let (slow, done) = (self.b.create_block(), self.b.create_block());
+                    self.b.append_block_param(done, I64);
                     let v = self.small(176 + k, x, y, slow);
-                    self.values[id] = Some(v);
-                    let (on, args) = self.pass(next, &block.out)?;
-                    self.b.ins().jump(on, &args);
-                    // Other operands: what the site's feedback says the
-                    // send does for them, if it says anything; else the
-                    // helper. On the frame, either way.
+                    self.b.ins().jump(done, &[v.into()]);
+                    // Other operands: the send.
                     self.b.switch_to_block(slow);
                     self.b.seal_block(slow);
-                    self.flush(block, state)?;
-                    match u.sites.binary_search_by_key(&ip, |c| c.ip) {
-                        Ok(k) => self.site(&u.sites[k], d, next)?,
-                        Err(_) => {
-                            self.b.set_cold_block(slow);
-                            self.step(ip, d, Some(next))?;
-                        }
-                    }
-                    // The node is its block's last, and the block goes on
-                    // at the next instruction.
-                    return matches!(block.end, End::Jump(t) if t == next).then_some(());
+                    return self.send(index, id, done, next);
+                }
+                Op::Send { .. } => {
+                    let state = node.state.as_ref()?;
+                    let next = state.ip + instruction_length(u.bytes[state.ip]);
+                    let done = self.b.create_block();
+                    self.b.append_block_param(done, I64);
+                    return self.send(index, id, done, next);
                 }
             };
             self.values[id] = Some(v);
@@ -1267,6 +1368,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let (on, args) = self.pass(*target, &block.out)?;
                 self.b.ins().jump(on, &args);
             }
+            // A send ends its block itself.
+            End::Framed(_) => return None,
             // Branches on true and false; anything else is the helper's.
             End::Branch {
                 on,
@@ -1479,9 +1582,6 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let b1 = if len > 1 { bytes[ip + 1] as usize } else { 0 };
         let b2 = if len > 2 { bytes[ip + 2] as usize } else { 0 };
         let (_, _, flow) = effect(u, ip)?;
-        if let Ok(k) = u.sites.binary_search_by_key(&ip, |c| c.ip) {
-            return self.site(&u.sites[k], d, next);
-        }
         match opcode {
             // A local kept in an Array that closures share: read or
             // written there, if it is an Array (that may be written) with
@@ -1891,15 +1991,16 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.seal_block(on);
     }
 
-    /// A send compiled from its site's feedback: the receiver's lineage
-    /// picks a case, whose action happens in line; no case, or an action
-    /// that finds what it does not cover, and the helper sends.
+    /// The send being generated, from its site's feedback: the receiver's
+    /// lineage picks a case, whose action happens in line, on values where
+    /// it needs no frame ([`Emitter::answer`]); no case, or an action that
+    /// finds what it does not cover, and the helper sends.
     fn site(&mut self, s: &Site, d: usize, next: usize) -> Option<()> {
         let o = self.u.object;
         let f = Self::flags();
         let n = s.args;
         let key = if s.ordinary {
-            self.load_slot(d.checked_sub(1 + n)?)
+            self.operand(d.checked_sub(1 + n)?)?
         } else {
             d.checked_sub(n)?;
             self.frame_field(self.u.frame.receiver)
@@ -1945,7 +2046,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.switch_to_block(slow);
         self.b.seal_block(slow);
         self.b.set_cold_block(slow);
-        self.step(s.ip, d, Some(next))
+        let framed = self.frame()?;
+        self.b.ins().jump(framed, &[]);
+        Some(())
     }
 
     /// A megamorphic site, for a receiver `key` (an object, of the header
@@ -2076,17 +2179,15 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.guard(has, slow);
             let offset = self.b.ins().ishl_imm_u(a, 3);
             let slot = self.b.ins().iadd(key, offset);
-            let result = if s.ordinary { d - 1 - n } else { d - n };
             if setter {
-                let value = self.load_slot(d - 1);
+                let value = self.operand(d - 1)?;
                 self.barrier(key)?;
                 self.b.ins().store(f, value, slot, o.slots);
-                self.store_slot(result, key);
+                self.answer(key)?;
             } else {
                 let v = self.b.ins().load(I64, f, slot, o.slots);
-                self.store_slot(result, v);
+                self.answer(v)?;
             }
-            self.next(next)?;
             self.b.switch_to_block(miss);
             self.b.seal_block(miss);
         }
@@ -2101,6 +2202,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let target = self.b.ins().iadd(targets, offset);
         let site_code = self.b.ins().iadd_imm_s(a, 1);
         let site_code = self.b.ins().ireduce(ir::types::I32, site_code);
+        let slow = self.frame()?;
         self.call_at(s, key, target, site_code, Err(locals), d, next, slow)
     }
 
@@ -2229,21 +2331,17 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.guard(has, slow);
                 let offset = i32::try_from(i64::from(o.slots) + 8 * slot as i64).ok()?;
                 if setter {
-                    let value = self.load_slot(d - 1);
+                    let value = self.operand(d - 1)?;
                     self.barrier(key)?;
                     self.b.ins().store(f, value, key, offset);
                     // The answer is the receiver.
-                    self.store_slot(result, key);
+                    self.answer(key)
                 } else {
                     let v = self.b.ins().load(I64, f, key, offset);
-                    self.store_slot(result, v);
+                    self.answer(v)
                 }
-                self.next(next)
             }
-            Action::Itself => {
-                self.store_slot(result, key);
-                self.next(next)
-            }
+            Action::Itself => self.answer(key),
             Action::Size => {
                 if n != 0 {
                     return None;
@@ -2261,8 +2359,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let size = self.b.ins().load(ir::types::I32, f, key, o.size);
                 let size = self.b.ins().uextend(I64, size);
                 let v = self.b.ins().ishl_imm_u(size, 1);
-                self.store_slot(result, v);
-                self.next(next)
+                self.answer(v)
             }
             Action::At => {
                 if n != 1 {
@@ -2274,11 +2371,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.b.ins().brif(array, elements, &[], bytes, &[]);
                 self.b.switch_to_block(elements);
                 self.b.seal_block(elements);
-                let index = self.load_slot(d - 1);
+                let index = self.operand(d - 1)?;
                 let at = self.element(key, index, slow);
                 let v = self.b.ins().load(I64, f, at, o.slots);
-                self.store_slot(result, v);
-                self.next(next)?;
+                self.answer(v)?;
                 // A String or ByteArray: the byte, as a SmallInteger.
                 self.b.switch_to_block(bytes);
                 self.b.seal_block(bytes);
@@ -2289,7 +2385,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     (o.string - o.bytes) as i64,
                 );
                 self.guard(has, slow);
-                let index = self.load_slot(d - 1);
+                let index = self.operand(d - 1)?;
                 // `element` answers the address for words: an eighth of
                 // the way there is the byte's.
                 let at = self.element(key, index, slow);
@@ -2298,34 +2394,31 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let at = self.b.ins().iadd(key, offset);
                 let byte = self.b.ins().uload8(I64, f, at, o.slots);
                 let v = self.b.ins().ishl_imm_u(byte, 1);
-                self.store_slot(result, v);
-                self.next(next)
+                self.answer(v)
             }
             Action::AtPut => {
                 if n != 2 {
                     return None;
                 }
                 masked(self, o.array_writable_mask, o.array)?;
-                let index = self.load_slot(d - 2);
-                let value = self.load_slot(d - 1);
+                let index = self.operand(d - 2)?;
+                let value = self.operand(d - 1)?;
                 let at = self.element(key, index, slow);
                 self.barrier(key)?;
                 self.b.ins().store(f, value, at, o.slots);
                 // The answer is the value.
-                self.store_slot(result, value);
-                self.next(next)
+                self.answer(value)
             }
             Action::Identical => {
                 if n != 1 {
                     return None;
                 }
-                let other = self.load_slot(d - 1);
+                let other = self.operand(d - 1)?;
                 let same = self.b.ins().icmp(IntCC::Equal, key, other);
                 let truth = self.reg(REGS_TRUE);
                 let falsity = self.reg(REGS_FALSE);
                 let v = self.b.ins().select(same, truth, falsity);
-                self.store_slot(result, v);
-                self.next(next)
+                self.answer(v)
             }
             Action::BitAnd | Action::BitOr | Action::BitXor => {
                 // Of two SmallIntegers, whose tags are zero: so is the
@@ -2333,7 +2426,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 if n != 1 || header.is_some() {
                     return None;
                 }
-                let other = self.load_slot(d - 1);
+                let other = self.operand(d - 1)?;
                 let tag = self.b.ins().band_imm_u(other, 1);
                 let small = self.b.ins().icmp_imm_u(IntCC::Equal, tag, 0);
                 self.guard(small, slow);
@@ -2342,8 +2435,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     Action::BitOr => self.b.ins().bor(key, other),
                     _ => self.b.ins().bxor(key, other),
                 };
-                self.store_slot(result, v);
-                self.next(next)
+                self.answer(v)
             }
             Action::Quo | Action::Rem => {
                 // Of two SmallIntegers, the divisor not 0 or -1 (whose
@@ -2351,7 +2443,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 if n != 1 || header.is_some() {
                     return None;
                 }
-                let other = self.load_slot(d - 1);
+                let other = self.operand(d - 1)?;
                 let tag = self.b.ins().band_imm_u(other, 1);
                 let small = self.b.ins().icmp_imm_u(IntCC::Equal, tag, 0);
                 self.guard(small, slow);
@@ -2365,15 +2457,14 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 } else {
                     self.b.ins().srem(key, other)
                 };
-                self.store_slot(result, v);
-                self.next(next)
+                self.answer(v)
             }
             Action::Concatenate => {
                 if n != 1 {
                     return None;
                 }
                 masked(self, o.code_mask, o.string)?;
-                let other = self.load_slot(d - 1);
+                let other = self.operand(d - 1)?;
                 let tag = self.b.ins().band_imm_u(other, 1);
                 self.guard(tag, slow);
                 let its = self.b.ins().load(I64, f, other, o.header);
@@ -2407,8 +2498,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.b
                     .ins()
                     .call_indirect(self.resume_signature, join, &[to, a, la, b, lb]);
-                self.store_slot(result, fresh);
-                self.next(next)
+                self.answer(fresh)
             }
             Action::Float(operation) => {
                 // IEEE 754 arithmetic: a zero divisor gives an infinity
@@ -2417,7 +2507,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     return None;
                 }
                 masked(self, o.code_mask, o.float)?;
-                let other = self.load_slot(d - 1);
+                let other = self.operand(d - 1)?;
                 let y = self.b.declare_var(ir::types::F64);
                 let (object, small, both) = (
                     self.b.create_block(),
@@ -2451,8 +2541,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     Arithmetic::Multiply => self.b.ins().fmul(x, y),
                     Arithmetic::Divide => self.b.ins().fdiv(x, y),
                 };
-                self.float(v, result, slow);
-                self.next(next)
+                let fresh = self.float(v, slow);
+                self.answer(fresh)
             }
             Action::AsFloat => {
                 if n != 0 || header.is_some() {
@@ -2460,8 +2550,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 }
                 let integer = self.b.ins().sshr_imm_u(key, 1);
                 let v = self.b.ins().fcvt_from_sint(ir::types::F64, integer);
-                self.float(v, result, slow);
-                self.next(next)
+                let fresh = self.float(v, slow);
+                self.answer(fresh)
             }
             Action::Compare(comparison) => {
                 // Of two Floats: false if either is not a number.
@@ -2469,7 +2559,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     return None;
                 }
                 masked(self, o.code_mask, o.float)?;
-                let other = self.load_slot(d - 1);
+                let other = self.operand(d - 1)?;
                 let tag = self.b.ins().band_imm_u(other, 1);
                 self.guard(tag, slow);
                 let its = self.b.ins().load(I64, f, other, o.header);
@@ -2489,14 +2579,14 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let truth = self.reg(REGS_TRUE);
                 let falsity = self.reg(REGS_FALSE);
                 let v = self.b.ins().select(test, truth, falsity);
-                self.store_slot(result, v);
-                self.next(next)
+                self.answer(v)
             }
             Action::Value => {
                 let header = header?;
                 if !s.ordinary {
                     return None;
                 }
+                let slow = self.frame()?;
                 self.value(s, key, header, d, next, slow, false)
             }
             Action::ValueWithArguments => {
@@ -2504,6 +2594,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 if n != 1 {
                     return None;
                 }
+                let slow = self.frame()?;
                 self.value(s, key, header, d, next, slow, true)
             }
             Action::NumArgs => {
@@ -2513,8 +2604,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 masked(self, o.code_mask, o.closure)?;
                 let offset = o.slots + 8 * o.closure_num_args as i32;
                 let v = self.b.ins().load(I64, f, key, offset);
-                self.store_slot(result, v);
-                self.next(next)
+                self.answer(v)
             }
             Action::New => {
                 // The receiver is a class. One the table has: an object
@@ -2551,9 +2641,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.b.ins().store(f, first, fresh, o.header);
                 self.b.ins().store(f, slots, fresh, o.size);
                 self.fill(fresh, slot_bytes);
-                self.store_slot(result, fresh);
                 self.max_depth = self.max_depth.max(result + 1);
-                self.next(next)
+                self.answer(fresh)
             }
             Action::NewArray => {
                 if n != 1 || header.is_none() {
@@ -2566,7 +2655,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.guard(first, slow);
                 // A SmallInteger from 0 to the most made here: its tag
                 // is zero, and it is twice the count.
-                let twice = self.load_slot(d - 1);
+                let twice = self.operand(d - 1)?;
                 let tag = self.b.ins().band_imm_u(twice, 1);
                 let small = self.b.ins().icmp_imm_u(IntCC::Equal, tag, 0);
                 self.guard(small, slow);
@@ -2584,17 +2673,18 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let count = self.b.ins().ushr_imm_u(twice, 1);
                 self.b.ins().store(f, count, fresh, o.size);
                 self.fill(fresh, element_bytes);
-                self.store_slot(result, fresh);
-                self.next(next)
+                self.answer(fresh)
             }
-            Action::Call { code, locals } => self.call(s, key, code, locals, d, next, slow),
+            Action::Call { code, locals } => {
+                let slow = self.frame()?;
+                self.call(s, key, code, locals, d, next, slow)
+            }
         }
     }
 
-    /// A fresh Float of the value given, NaN made canonical, into the
-    /// operand slot `result`; to `slow`, nothing done, if one cannot be
-    /// made here.
-    fn float(&mut self, v: ir::Value, result: usize, slow: ir::Block) {
+    /// A fresh Float of the value given, NaN made canonical; to `slow`,
+    /// nothing done, if one cannot be made here.
+    fn float(&mut self, v: ir::Value, slow: ir::Block) -> ir::Value {
         let o = self.u.object;
         let f = Self::flags();
         let first = self.reg(REGS_FLOAT_HEADER);
@@ -2609,7 +2699,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let canonical = self.b.ins().f64const(f64::NAN);
         let v = self.b.ins().select(nan, canonical, v);
         self.b.ins().store(f, v, fresh, o.slots);
-        self.store_slot(result, fresh);
+        fresh
     }
 
     /// A send in line to an ordinary method, for a receiver of the case's
@@ -3352,6 +3442,82 @@ mod tests {
         assert_eq!(g.blocks[1].live, [false, true]);
         assert_eq!(g.blocks[1].out, [Value::Param(1)]);
         assert!(matches!(g.blocks[1].end, End::Jump(0)));
+    }
+
+    /// A site at instruction 1 that has seen lineage 5 do `action`.
+    fn site(action: Action) -> [Site; 1] {
+        [Site {
+            ip: 1,
+            args: 0,
+            ordinary: true,
+            cases: vec![Case {
+                lineage: 5,
+                path: None,
+                action,
+            }],
+            mega: 0,
+        }]
+    }
+
+    #[test]
+    fn a_send_in_the_graph_passes_its_answer_on_only_if_a_case_can_give_one() {
+        // local 0 foo, returned.
+        let code = [120, 64, op::RETURN_TOP];
+        let getter = site(Action::Get(0));
+        let mut u = unit(&code, 1);
+        u.sites = &getter;
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        // The send starts a block, and takes the local as its receiver.
+        let send = &g.blocks[g.at[1].expect("a block") as usize];
+        let taken = Op::Send { site: 0, taken: 1 };
+        assert_eq!(g.nodes[send.nodes.start].op, taken);
+        assert_eq!(send.live, [false, true]);
+        // A getter answers without the frame: the answer is passed on.
+        assert!(matches!(send.end, End::Jump(2)));
+        assert_eq!(g.blocks[2].live, [false, true]);
+        // A method is called on the frame, where the next block finds the
+        // answer.
+        let call = site(Action::Call { code: 0, locals: 0 });
+        u.sites = &call;
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        assert!(matches!(g.blocks[1].end, End::Framed(2)));
+        assert_eq!(g.blocks[2].clean, [true, true]);
+    }
+
+    #[test]
+    fn a_getter_runs_without_the_frame() {
+        let Some(mut jit) = Jit::new() else { return };
+        // local 0 foo, returned, where foo reads slot 0 of an object of
+        // lineage 5.
+        let code = [120, 64, op::RETURN_TOP];
+        let getter = site(Action::Get(0));
+        let mut u = unit(&code, 1);
+        u.sites = &getter;
+        u.step = noting;
+        let c = jit.compile(&u).expect("compiles");
+        // An object of one slot: its header, its size, the slot.
+        let object = [5u64 << 40, 1, 777];
+        let reference = object.as_ptr() as u64 + 1;
+        let mut stack = [0u64; 16];
+        let mut frame = [0u64; 12];
+        frame[5] = 2;
+        stack[2] = reference;
+        let mut regs = regs(&mut stack, &mut frame);
+        FIRST.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!((c.entry)(&mut regs, 0), RETURNED);
+        assert_eq!(stack[0], 777);
+        // The receiver was never pushed, and the helper never called.
+        assert_eq!(stack[3], 0);
+        assert_eq!(FIRST.load(core::sync::atomic::Ordering::Relaxed), u64::MAX);
+        // A receiver of another lineage: the helper sends, and finds the
+        // receiver on the frame.
+        let other = [6u64 << 40, 1, 777];
+        let mut stack = [0u64; 16];
+        stack[2] = other.as_ptr() as u64 + 1;
+        let mut regs = self::regs(&mut stack, &mut frame);
+        (c.entry)(&mut regs, 0);
+        assert_eq!(FIRST.load(core::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(stack[3], stack[2]);
     }
 
     #[test]

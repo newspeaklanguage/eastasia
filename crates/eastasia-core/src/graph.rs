@@ -10,14 +10,20 @@
 //! passes them. The slots are the interpreter's: the frame's locals, then
 //! its operands.
 //!
-//! **This first cut keeps the interpreter's frame as the place values come
-//! back to.** An instruction that may call out of compiled code (a send, an
-//! allocation, anything the helper runs) ends its block ([`End::Out`]): the
+//! **This cut keeps the interpreter's frame as the place values come back
+//! to.** Whatever may call out of compiled code happens on the frame: the
 //! slots are written to the frame before it and read from the frame after
 //! it, since what it calls may move objects and may leave to the
-//! interpreter. So values live in registers from one such instruction to
-//! the next, across the pushes, pops, stores, SmallInteger operations and
-//! branches between them, and no further.
+//! interpreter. So values live in registers from one such point to the
+//! next, and no further.
+//!
+//! - An instruction the helper runs, or an allocation, ends its block
+//!   ([`End::Out`]).
+//! - A send whose site has feedback is a node ([`Op::Send`]) with the
+//!   receiver and arguments as values. Where the feedback's case needs no
+//!   frame (an accessor, a native done in line) the answer is a value
+//!   like any other and the frame is not touched; where it calls a method
+//!   or a closure, the frame is written just before the call.
 //!
 //! Each point where compiled code can leave carries a [`State`]: the
 //! instruction, and the value of every slot there. It says what the
@@ -27,8 +33,9 @@
 //! Every block's first instruction is an entry of the compiled code (the
 //! frame's slots are read as the parameters), and so is every instruction
 //! that ends a block with [`End::Out`] (the frame holds everything
-//! already). The instructions between are not: a frame the interpreter
-//! stopped at one of them goes on interpreted.
+//! already). A send with feedback starts a block, so it is an entry. The
+//! instructions between are not: a frame the interpreter stopped at one of
+//! them goes on interpreted.
 
 use std::ops::Range;
 
@@ -66,10 +73,8 @@ pub enum Op {
     /// leaves to the interpreter ([`Node::state`]).
     Parameter(usize),
     /// Common send `k` (`+` is 0) of two values, computed here when both
-    /// are SmallIntegers and the result is one. Otherwise the send happens
-    /// on the frame ([`Node::state`]), and the code goes on at the next
-    /// instruction from what the frame holds. The node is its block's
-    /// last.
+    /// are SmallIntegers and the result is one. Otherwise it is a send
+    /// like [`Op::Send`]. The node is its block's last.
     Small {
         /// Which send.
         k: u8,
@@ -77,6 +82,21 @@ pub enum Op {
         x: Value,
         /// The argument.
         y: Value,
+    },
+    /// A send whose site has feedback. Its operands are the top `taken`
+    /// slots of the frame before it ([`Node::state`]): the receiver, if
+    /// the send has one on the stack, and the arguments. Where the
+    /// feedback's case for the receiver needs no frame (an accessor, a
+    /// native done in line), the answer is computed from those values;
+    /// otherwise the send happens on the frame, and the code goes on at
+    /// the next instruction from what the frame holds. The node is its
+    /// block's first and last; the block ends with [`End::Framed`] if no
+    /// case can answer without the frame.
+    Send {
+        /// The site, by its index among the method's.
+        site: usize,
+        /// How many slots the send takes.
+        taken: usize,
     },
 }
 
@@ -131,6 +151,10 @@ pub enum End {
         /// The frame before the branch.
         state: State,
     },
+    /// After a send ([`Op::Send`]) none of whose cases is done without
+    /// the frame: the code goes on at the instruction given from what the
+    /// frame holds, and no slot is passed on.
+    Framed(usize),
     /// A return from the frame.
     Return(Answer),
     /// The instruction of `state` happens on the frame: a send, or
@@ -177,7 +201,7 @@ impl Block {
         match self.end {
             End::Jump(t) => [Some(t), None],
             End::Branch { taken, fall, .. } => [Some(taken), Some(fall)],
-            End::Return(_) | End::Out { .. } => [None, None],
+            End::Framed(_) | End::Return(_) | End::Out { .. } => [None, None],
         }
     }
 }
@@ -193,6 +217,11 @@ pub struct Graph {
     pub at: Vec<Option<u32>>,
     /// For each instruction, whether it ends its block with [`End::Out`].
     pub out: Vec<bool>,
+    /// For each instruction, whether running code comes to it from the
+    /// frame: the method's first, a closure's first, and the one after an
+    /// instruction that may happen on the frame. Elsewhere the frame's
+    /// slots are read only when the code is entered from outside.
+    pub warm: Vec<bool>,
 }
 
 /// What kind of instruction the graph makes of one.
@@ -201,6 +230,8 @@ enum Kind {
     Value,
     /// [`Op::Small`].
     Small,
+    /// [`Op::Send`], of the site given.
+    Send(usize),
     /// The end of its block.
     End,
 }
@@ -221,8 +252,16 @@ fn kind(u: &Unit, ip: usize) -> Kind {
     if small {
         return Kind::Small;
     }
-    if u.sites.binary_search_by_key(&ip, |c| c.ip).is_ok() {
-        return Kind::End;
+    // A send whose site has feedback, if the site agrees with the
+    // instruction about what the send takes; else it is the helper's.
+    if let Ok(k) = u.sites.binary_search_by_key(&ip, |c| c.ip) {
+        let s = &u.sites[k];
+        return match effect(u, ip) {
+            Some((taken, 1, Flow::Next)) if taken == s.args + usize::from(s.ordinary) => {
+                Kind::Send(k)
+            }
+            _ => Kind::End,
+        };
     }
     match opcode {
         // Parameter 0 is the helper's.
@@ -254,6 +293,7 @@ impl Graph {
     pub(crate) fn build(u: &Unit, depth: &[u16]) -> Option<Graph> {
         let n = u.bytes.len();
         let mut leader = vec![false; n];
+        let mut warm = vec![false; n];
         let mut mark =
             |ip: usize| -> Option<()> { (*depth.get(ip)? != NO_ENTRY).then(|| leader[ip] = true) };
         mark(0)?;
@@ -271,16 +311,31 @@ impl Graph {
                 Flow::Closure { after, .. } => {
                     mark(next)?;
                     mark(after)?;
+                    (warm[next], warm[after]) = (true, true);
                 }
-                Flow::Next if !matches!(kind(u, ip), Kind::Value) => mark(next)?,
-                Flow::Next | Flow::Leave => {}
+                Flow::Next => match kind(u, ip) {
+                    Kind::Value => {}
+                    // A send is an entry: the frame may be found there.
+                    Kind::Send(_) => {
+                        mark(ip)?;
+                        mark(next)?;
+                        warm[next] = true;
+                    }
+                    Kind::Small | Kind::End => {
+                        mark(next)?;
+                        warm[next] = true;
+                    }
+                },
+                Flow::Leave => {}
             }
         }
+        warm[0] = true;
         let mut g = Graph {
             blocks: Vec::new(),
             nodes: Vec::new(),
             at: vec![None; n],
             out: vec![false; n],
+            warm,
         };
         for start in 0..n {
             if leader[start] {
@@ -334,6 +389,21 @@ impl Graph {
                     slots.truncate(d - 2);
                     slots.push(v);
                     break End::Jump(next);
+                }
+                Kind::Send(site) => {
+                    let (taken, _, _) = effect(u, ip)?;
+                    let op = Op::Send { site, taken };
+                    let v = self.node(op, Some(state(&slots)));
+                    slots.truncate(d.checked_sub(taken)?);
+                    slots.push(v);
+                    let s = &u.sites[site];
+                    let direct = s.cases.iter().any(|c| !c.action.on_frame())
+                        || (s.mega != 0 && s.args <= 1);
+                    break if direct {
+                        End::Jump(next)
+                    } else {
+                        End::Framed(next)
+                    };
                 }
                 Kind::End => match opcode {
                     0..=31 | op::BRANCH_BACK | op::BRANCH => {
@@ -506,9 +576,18 @@ impl Graph {
                 }
             };
             for node in &self.nodes[block.nodes.clone()] {
-                if let Op::Small { x, y, .. } = node.op {
-                    used(x);
-                    used(y);
+                match node.op {
+                    Op::Small { x, y, .. } => {
+                        used(x);
+                        used(y);
+                    }
+                    Op::Send { taken, .. } => {
+                        if let Some(state) = &node.state {
+                            let from = state.slots.len() - taken;
+                            state.slots[from..].iter().for_each(|&v| used(v));
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(state) = &node.state {
                     written(state, &mut used);
@@ -523,7 +602,7 @@ impl Graph {
                 }
                 End::Out { state, .. } => written(state, &mut used),
                 End::Return(Answer::Value(v)) => used(*v),
-                End::Return(_) | End::Jump(_) => {}
+                End::Return(_) | End::Jump(_) | End::Framed(_) => {}
             }
             self.blocks[b].live = live;
         }
