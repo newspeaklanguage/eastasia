@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod builder;
 pub mod feedback;
 pub mod gc;
+pub mod graph;
 pub mod image;
 pub mod interpreter;
 pub mod jit;

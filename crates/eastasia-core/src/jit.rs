@@ -1,37 +1,46 @@
 // Copyright (c) 2026-2027, Gilad Bracha. All rights reserved. Use of this source
 // code is governed by a BSD-style license that can be found in the LICENSE file.
 
-//! The compiler, first cut (design, section 7): V5 bytecode to machine code
-//! through Cranelift, **over the interpreter's frames**.
+//! The compiler (design, section 7): V5 bytecode to machine code through
+//! Cranelift, **over the interpreter's frames**.
 //!
-//! A compiled method runs on the VM's operand stack and in the frame the
-//! interpreter pushed for it, with the interpreter's layout. So wherever it
-//! calls out, the machine state is the interpreter's: a collection, a
-//! checkpoint, a population query, the debugger and a replay see what they
-//! would see without the compiler, and leaving compiled code (an uncommon
-//! case, a safepoint that is due, a change to the program) is a return to
-//! the interpreter's loop, which carries on at the frame's instruction.
+//! A compiled method runs in the frame the interpreter pushed for it, with
+//! the interpreter's layout, on the VM's operand stack. Its code is
+//! generated from the method's graph ([`crate::graph`]), in which the
+//! frame's slots are values: between two instructions that may call out,
+//! they live in registers. Before such an instruction the code writes to
+//! the frame what the frame does not hold yet, and after it reads from the
+//! frame what it goes on to use. So wherever it calls out, the machine
+//! state is the interpreter's: a collection, a checkpoint, a population
+//! query, the debugger and a replay see what they would see without the
+//! compiler, and leaving compiled code (an uncommon case, a safepoint that
+//! is due, a change to the program) is a return to the interpreter's loop,
+//! which carries on at the frame's instruction.
 //!
-//! What is compiled in line: pushes, pops, stores to locals, literals,
-//! branches on booleans, SmallInteger `+ - < > <= >= =` guarded by tag
-//! and overflow tests, and, where a send site has seen one lineage, the
-//! accessor it ran (the slot is read or written) or the ordinary method it
-//! ran: the code pushes the method's frame, exactly the interpreter's, and
-//! calls the method's code, which pops the frame when it returns
-//! ([`RETURNED`]). Everything else (other sends, closures, arrays) calls
-//! [`Step`], the runtime's one helper, which runs that instruction as the
-//! interpreter would and then runs compiled callees natively. The helper
-//! answers whether the compiled code may go on at the instruction it
-//! expects; if not, the code returns to its caller at once and touches
-//! nothing more, and so does its caller.
+//! In registers: pushes, pops, stores to locals, literals, branches on
+//! booleans, returns, and the common sends of two SmallIntegers, behind
+//! tag and overflow tests. On the frame: every other instruction. Where a
+//! send site has seen a lineage, the code does there what the send ran:
+//! the slot of an accessor is read or written, a native is done in line,
+//! or the frame of an ordinary method is pushed, exactly the
+//! interpreter's, and the method's code called, which pops the frame when
+//! it returns ([`RETURNED`]). Everything else calls [`Step`], the
+//! runtime's one helper, which runs that instruction as the interpreter
+//! would and then runs compiled callees natively. The helper answers
+//! whether the compiled code may go on at the instruction it expects; if
+//! not, the code returns to its caller at once and touches nothing more,
+//! and so does its caller.
 //!
 //! While compiled code runs, [`Regs`] says which frame is on top; the
 //! helper takes the VM's frame count from it, and the stack's length from
 //! its arguments.
 //!
-//! Every reachable instruction is an entry, so the interpreter's loop can
-//! enter a compiled method wherever the top frame is: after a callee
-//! returns, in the middle of a loop that became hot, after a safepoint.
+//! The entries are the first instruction of each block of the graph and
+//! every instruction that happens on the frame, so the interpreter's loop
+//! can enter a compiled method where a frame is after a callee returns,
+//! at the head of a loop that became hot, after a safepoint. A frame at
+//! another instruction (a push between two of those) goes on interpreted
+//! to the next.
 //!
 //! Nothing compiled refers to the heap: literals are read through the
 //! frame, and nil, true and false through [`Regs`], which the runtime
@@ -48,6 +57,8 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, ir::Function};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use eurasia_core::bytecode::{instruction_length, op};
+
+use crate::graph::{Answer, Block, End, Graph, Op, State, Value};
 
 /// What compiled code reads from the VM, at a fixed address for the VM's
 /// life. The runtime fills it before compiled code runs and after every
@@ -701,7 +712,7 @@ pub struct Compiled {
 pub const NO_ENTRY: u16 = u16::MAX;
 
 /// How an instruction leaves.
-enum Flow {
+pub(crate) enum Flow {
     /// To the next instruction.
     Next,
     /// To `target`.
@@ -716,7 +727,7 @@ enum Flow {
 }
 
 /// An instruction's effect on the operand depth, and where it goes.
-fn effect(u: &Unit, ip: usize) -> Option<(usize, usize, Flow)> {
+pub(crate) fn effect(u: &Unit, ip: usize) -> Option<(usize, usize, Flow)> {
     let b = u.bytes;
     let opcode = b[ip];
     let len = instruction_length(opcode);
@@ -875,6 +886,7 @@ impl Jit {
 
     fn try_compile(&mut self, u: &Unit) -> Option<Compiled> {
         let depth = depths(u)?;
+        let graph = Graph::build(u, &depth)?;
         let call_conv = CallConv::triple_default(self.isa.triple());
         let mut signature = Signature::new(call_conv);
         signature.params.extend([AbiParam::new(I64); 2]);
@@ -882,7 +894,7 @@ impl Jit {
         let mut function = Function::with_name_signature(UserFuncName::default(), signature);
         let max_depth = {
             let b = FunctionBuilder::new(&mut function, &mut self.builder);
-            Emitter::new(b, u, &depth, call_conv).emit(self.isa.frontend_config())?
+            Emitter::new(b, u, &depth, &graph, call_conv).emit(self.isa.frontend_config())?
         };
         self.context.clear();
         self.context.func = function;
@@ -901,9 +913,16 @@ impl Jit {
         // SAFETY: `address` is the start of the function just installed,
         // whose signature is `Entry`'s.
         let entry = unsafe { core::mem::transmute::<*const u8, Entry>(address) };
+        // The entries: where a block of the graph starts, and the
+        // instructions that happen on the frame.
+        let entries: Vec<u16> = depth
+            .iter()
+            .enumerate()
+            .map(|(ip, &d)| if graph.entry(ip) { d } else { NO_ENTRY })
+            .collect();
         Some(Compiled {
             entry,
-            depth: depth.into(),
+            depth: entries.into(),
             max_depth,
             size,
         })
@@ -914,7 +933,20 @@ struct Emitter<'a, 'u> {
     b: FunctionBuilder<'a>,
     u: &'u Unit<'u>,
     depth: &'u [u16],
+    graph: &'u Graph,
+    /// For each instruction that starts a block of the graph: where the
+    /// code is entered there from the frame.
     blocks: Vec<Option<ir::Block>>,
+    /// For each instruction that happens on the frame: its code, which is
+    /// where the code is entered there.
+    posts: Vec<Option<ir::Block>>,
+    /// The code of each block of the graph, which takes the block's live
+    /// slots.
+    mains: Vec<ir::Block>,
+    /// The graph's nodes generated so far.
+    values: Vec<Option<ir::Value>>,
+    /// The slots the block being generated was given.
+    params: Vec<Option<ir::Value>>,
     regs: ir::Value,
     /// The address of the frame's first local.
     base: Variable,
@@ -934,6 +966,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         mut b: FunctionBuilder<'a>,
         u: &'u Unit<'u>,
         depth: &'u [u16],
+        graph: &'u Graph,
         call_conv: CallConv,
     ) -> Emitter<'a, 'u> {
         let start = b.create_block();
@@ -955,15 +988,37 @@ impl<'a, 'u> Emitter<'a, 'u> {
         signature.params.extend([AbiParam::new(I64); 5]);
         signature.returns.push(AbiParam::new(I64));
         let resume_signature = b.import_signature(signature);
-        let blocks = depth
+        let blocks = graph
+            .at
             .iter()
-            .map(|&d| (d != NO_ENTRY).then(|| b.create_block()))
+            .map(|at| at.map(|_| b.create_block()))
+            .collect();
+        let posts = graph
+            .out
+            .iter()
+            .map(|&out| out.then(|| b.create_block()))
+            .collect();
+        let mains = graph
+            .blocks
+            .iter()
+            .map(|block| {
+                let main = b.create_block();
+                for _ in block.live.iter().filter(|&&live| live) {
+                    b.append_block_param(main, I64);
+                }
+                main
+            })
             .collect();
         Emitter {
             b,
             u,
             depth,
+            graph,
             blocks,
+            posts,
+            mains,
+            values: vec![None; graph.nodes.len()],
+            params: Vec::new(),
             regs,
             base,
             args,
@@ -1066,9 +1121,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.reload();
         let entry = self.b.block_params(self.b.current_block()?)[1];
         let mut switch = Switch::new();
-        for (ip, block) in self.blocks.iter().enumerate() {
-            if let Some(block) = block {
-                switch.set_entry(ip as u128, *block);
+        for ip in 0..self.depth.len() {
+            if let Some(block) = self.blocks[ip].or(self.posts[ip]) {
+                switch.set_entry(ip as u128, block);
             }
         }
         let absent = self.b.create_block();
@@ -1077,11 +1132,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.set_cold_block(absent);
         let nothing = self.b.ins().iconst(I64, NO_SUCH_ENTRY as i64);
         self.b.ins().return_(&[nothing]);
-        for ip in 0..self.depth.len() {
-            if let Some(block) = self.block(ip) {
-                self.b.switch_to_block(block);
-                self.instruction(ip)?;
-            }
+        let deepest = self.depth.iter().filter(|&&d| d != NO_ENTRY).max();
+        self.max_depth = deepest.map_or(0, |&d| d as usize + 1);
+        for index in 0..self.graph.blocks.len() {
+            self.lower(index)?;
         }
         self.b.switch_to_block(self.leave);
         let zero = self.b.ins().iconst(I64, 0);
@@ -1091,332 +1145,344 @@ impl<'a, 'u> Emitter<'a, 'u> {
         Some(self.max_depth)
     }
 
-    fn instruction(&mut self, ip: usize) -> Option<()> {
+    /// The value `v` of the block being generated.
+    fn val(&self, v: Value) -> Option<ir::Value> {
+        match v {
+            Value::Param(k) => *self.params.get(k as usize)?,
+            Value::Node(id) => *self.values.get(id as usize)?,
+        }
+    }
+
+    /// Writes to the frame what `state` says it holds and it does not
+    /// hold yet.
+    fn flush(&mut self, block: &Block, state: &State) -> Option<()> {
+        for (k, &v) in state.slots.iter().enumerate() {
+            if block.dirty(k, v) {
+                let x = self.val(v)?;
+                self.store_slot(k, x);
+            }
+        }
+        Some(())
+    }
+
+    /// What the block at `target` takes of the slots `out`.
+    fn pass(&self, target: usize, out: &[Value]) -> Option<(ir::Block, Vec<ir::BlockArg>)> {
+        let graph = self.graph;
+        let t = (*graph.at.get(target)?)? as usize;
+        let to = &graph.blocks[t];
+        let mut args = Vec::new();
+        for (k, _) in to.live.iter().enumerate().filter(|&(_, &live)| live) {
+            args.push(self.val(*out.get(k)?)?.into());
+        }
+        Some((self.mains[t], args))
+    }
+
+    /// A block of the graph: where it is entered from the frame, whose
+    /// slots it reads, and its code.
+    fn lower(&mut self, index: usize) -> Option<()> {
+        let (u, graph) = (self.u, self.graph);
+        let block = &graph.blocks[index];
+        let (stub, main) = (self.block(block.ip)?, self.mains[index]);
+        self.b.switch_to_block(stub);
+        let mut args: Vec<ir::BlockArg> = Vec::new();
+        for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
+            args.push(self.load_slot(k).into());
+        }
+        self.b.ins().jump(main, &args);
+        self.b.switch_to_block(main);
+        let given = self.b.block_params(main).to_vec();
+        let mut given = given.into_iter();
+        self.params = block
+            .live
+            .iter()
+            .map(|&live| if live { given.next() } else { None })
+            .collect();
+        for id in block.nodes.clone() {
+            let node = &graph.nodes[id];
+            let v = match node.op {
+                Op::Nil => self.reg(REGS_NIL),
+                Op::False => self.reg(REGS_FALSE),
+                Op::True => self.reg(REGS_TRUE),
+                Op::Receiver => self.frame_field(u.frame.receiver),
+                Op::Mixin => self.frame_field(u.frame.mixin),
+                // A SmallInteger is its value shifted left by one.
+                Op::Integer(n) => self.b.ins().iconst(I64, n << 1),
+                Op::Literal(i) => {
+                    let literals = self.frame_field(u.frame.literals);
+                    let offset = i32::try_from(u.literal_base + 8 * i as i64).ok()?;
+                    self.b.ins().load(I64, Self::flags(), literals, offset)
+                }
+                Op::Parameter(p) => {
+                    let state = node.state.as_ref()?;
+                    // Parameter p of n is n - p words past the first.
+                    let count = self.b.use_var(self.arg_count);
+                    let ok =
+                        self.b
+                            .ins()
+                            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, count, p as i64);
+                    let (fast, slow) = (self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(ok, fast, &[], slow, &[]);
+                    self.b.switch_to_block(slow);
+                    self.b.seal_block(slow);
+                    self.b.set_cold_block(slow);
+                    self.flush(block, state)?;
+                    self.step(state.ip, state.slots.len(), None)?;
+                    self.b.switch_to_block(fast);
+                    self.b.seal_block(fast);
+                    let args = self.b.use_var(self.args);
+                    self.b.ins().load(I64, Self::flags(), args, -(8 * p as i32))
+                }
+                Op::Small { k, x, y } => {
+                    let state = node.state.as_ref()?;
+                    let (ip, d) = (state.ip, state.slots.len());
+                    let next = ip + 1;
+                    let (x, y) = (self.val(x)?, self.val(y)?);
+                    let slow = self.b.create_block();
+                    let v = self.small(176 + k, x, y, slow);
+                    self.values[id] = Some(v);
+                    let (on, args) = self.pass(next, &block.out)?;
+                    self.b.ins().jump(on, &args);
+                    // Other operands: what the site's feedback says the
+                    // send does for them, if it says anything; else the
+                    // helper. On the frame, either way.
+                    self.b.switch_to_block(slow);
+                    self.b.seal_block(slow);
+                    self.flush(block, state)?;
+                    match u.sites.binary_search_by_key(&ip, |c| c.ip) {
+                        Ok(k) => self.site(&u.sites[k], d, next)?,
+                        Err(_) => {
+                            self.b.set_cold_block(slow);
+                            self.step(ip, d, Some(next))?;
+                        }
+                    }
+                    // The node is its block's last, and the block goes on
+                    // at the next instruction.
+                    return matches!(block.end, End::Jump(t) if t == next).then_some(());
+                }
+            };
+            self.values[id] = Some(v);
+        }
+        match &block.end {
+            End::Jump(target) => {
+                let (on, args) = self.pass(*target, &block.out)?;
+                self.b.ins().jump(on, &args);
+            }
+            // Branches on true and false; anything else is the helper's.
+            End::Branch {
+                on,
+                taken,
+                fall,
+                state,
+            } => {
+                let v = self.val(*state.slots.last()?)?;
+                let taken = self.pass(*taken, &block.out)?;
+                let fall = self.pass(*fall, &block.out)?;
+                let (if_true, if_false) = if *on { (taken, fall) } else { (fall, taken) };
+                let truth = self.reg(REGS_TRUE);
+                let falsity = self.reg(REGS_FALSE);
+                let is_true = self.b.ins().icmp(IntCC::Equal, v, truth);
+                let other = self.b.create_block();
+                self.b
+                    .ins()
+                    .brif(is_true, if_true.0, &if_true.1, other, &[]);
+                self.b.switch_to_block(other);
+                self.b.seal_block(other);
+                let is_false = self.b.ins().icmp(IntCC::Equal, v, falsity);
+                let slow = self.b.create_block();
+                self.b
+                    .ins()
+                    .brif(is_false, if_false.0, &if_false.1, slow, &[]);
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                // A non-boolean: where the frame goes then is not known here.
+                self.flush(block, state)?;
+                self.step(state.ip, state.slots.len(), None)?;
+            }
+            End::Return(answer) => {
+                let result = match answer {
+                    Answer::Nil => self.reg(REGS_NIL),
+                    Answer::False => self.reg(REGS_FALSE),
+                    Answer::True => self.reg(REGS_TRUE),
+                    Answer::Receiver => self.frame_field(u.frame.receiver),
+                    Answer::Value(v) => self.val(*v)?,
+                };
+                self.ret(result);
+            }
+            End::Out { state, .. } => {
+                self.flush(block, state)?;
+                let post = (*self.posts.get(state.ip)?)?;
+                self.b.ins().jump(post, &[]);
+                self.b.switch_to_block(post);
+                self.out(state.ip)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Common send `opcode` of `x` and `y`: answers the result where both
+    /// are SmallIntegers and it is one, with the interpreter's conditions;
+    /// else goes to `slow`.
+    fn small(&mut self, opcode: u8, x: ir::Value, y: ir::Value, slow: ir::Block) -> ir::Value {
+        let both = self.b.ins().bor(x, y);
+        let tag = self.b.ins().band_imm_u(both, 1);
+        let fast = self.b.create_block();
+        self.b.ins().brif(tag, slow, &[], fast, &[]);
+        self.b.switch_to_block(fast);
+        self.b.seal_block(fast);
+        match opcode {
+            176 | 177 => {
+                let (v, overflow) = if opcode == 176 {
+                    self.b.ins().sadd_overflow(x, y)
+                } else {
+                    self.b.ins().ssub_overflow(x, y)
+                };
+                let on = self.b.create_block();
+                self.b.ins().brif(overflow, slow, &[], on, &[]);
+                self.b.switch_to_block(on);
+                self.b.seal_block(on);
+                v
+            }
+            // `*`: the product of one operand's value and the other as it
+            // is, if it is a SmallInteger.
+            178 => {
+                let a = self.b.ins().sshr_imm_u(x, 1);
+                let low = self.b.ins().imul(a, y);
+                let high = self.b.ins().smulhi(a, y);
+                let sign = self.b.ins().sshr_imm_u(low, 63);
+                let fits = self.b.ins().icmp(IntCC::Equal, high, sign);
+                self.guard(fits, slow);
+                low
+            }
+            // `//` and `\\`, which round down: for a divisor other than 0
+            // and -1 (whose quotient may not be a SmallInteger).
+            179 | 180 => {
+                let zero = self.b.ins().icmp_imm_u(IntCC::NotEqual, y, 0);
+                self.guard(zero, slow);
+                let minus = self.b.ins().icmp_imm_s(IntCC::NotEqual, y, -2);
+                self.guard(minus, slow);
+                // The remainder of the operands as they are is that of
+                // their values, as a SmallInteger.
+                let r = self.b.ins().srem(x, y);
+                let signs = self.b.ins().bxor(r, y);
+                let differ = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, signs, 0);
+                let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
+                let down = self.b.ins().band(differ, some);
+                if opcode == 179 {
+                    let q = self.b.ins().sdiv(x, y);
+                    let lower = self.b.ins().iadd_imm_s(q, -1);
+                    let q = self.b.ins().select(down, lower, q);
+                    self.b.ins().ishl_imm_u(q, 1)
+                } else {
+                    let other = self.b.ins().iadd(r, y);
+                    self.b.ins().select(down, other, r)
+                }
+            }
+            // `<<` by 0 to 62 bits, if nothing is lost.
+            181 => {
+                let within = self
+                    .b
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, y, 2 * 62);
+                self.guard(within, slow);
+                let by = self.b.ins().ushr_imm_u(y, 1);
+                let v = self.b.ins().ishl(x, by);
+                let back = self.b.ins().sshr(v, by);
+                let kept = self.b.ins().icmp(IntCC::Equal, back, x);
+                self.guard(kept, slow);
+                v
+            }
+            // `>>` of a SmallInteger that is not negative, by 0 to 63
+            // bits.
+            182 => {
+                let positive = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, x, 0);
+                self.guard(positive, slow);
+                let within = self
+                    .b
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, y, 2 * 63);
+                self.guard(within, slow);
+                let by = self.b.ins().ushr_imm_u(y, 1);
+                // The value of the receiver, shifted: at most 62 bits, so
+                // by 63 it is 0.
+                let a = self.b.ins().ushr_imm_u(x, 1);
+                let a = self.b.ins().ushr(a, by);
+                self.b.ins().ishl_imm_u(a, 1)
+            }
+            183 => self.b.ins().band(x, y),
+            184 => self.b.ins().bor(x, y),
+            _ => {
+                let condition = match opcode {
+                    185 => IntCC::SignedLessThan,
+                    186 => IntCC::SignedGreaterThan,
+                    187 => IntCC::SignedLessThanOrEqual,
+                    188 => IntCC::SignedGreaterThanOrEqual,
+                    _ => IntCC::Equal,
+                };
+                let test = self.b.ins().icmp(condition, x, y);
+                let truth = self.reg(REGS_TRUE);
+                let falsity = self.reg(REGS_FALSE);
+                self.b.ins().select(test, truth, falsity)
+            }
+        }
+    }
+
+    /// A return from the frame: `result` goes where the receiver was and
+    /// the frame is popped here. An activation that names the frame is
+    /// told the frame is gone. The frame's slots are not written: nothing
+    /// reads them again.
+    fn ret(&mut self, result: ir::Value) {
+        let u = self.u;
+        let f = Self::flags();
+        let o = u.object;
+        let frame = self.b.use_var(self.frame);
+        let activation = self.b.ins().load(I64, f, frame, u.frame.activation);
+        let (retire, pop) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(activation, retire, &[], pop, &[]);
+        self.b.switch_to_block(retire);
+        self.b.seal_block(retire);
+        // SmallInteger -1.
+        let gone = self.b.ins().iconst(I64, -2);
+        self.b
+            .ins()
+            .store(f, gone, activation, o.slots + 8 * o.activation_frame as i32);
+        self.b.ins().jump(pop, &[]);
+        self.b.switch_to_block(pop);
+        self.b.seal_block(pop);
+        let bp = self.b.ins().load(I64, f, frame, u.frame.bp);
+        let stack = self.reg(REGS_STACK);
+        let bp8 = self.b.ins().ishl_imm_u(bp, 3);
+        let at = self.b.ins().iadd(stack, bp8);
+        self.b.ins().store(f, result, at, 0);
+        let sp = self.b.ins().iadd_imm_s(bp, 1);
+        self.b.ins().store(f, sp, self.regs, REGS_SP);
+        let below = self.b.ins().iadd_imm_s(frame, -i64::from(u.frame.size));
+        self.b.ins().store(f, below, self.regs, REGS_FRAME);
+        let returned = self.b.ins().iconst(I64, RETURNED as i64);
+        self.b.ins().return_(&[returned]);
+    }
+    /// The instruction at `ip`, one that ends its block with
+    /// [`End::Out`], on the frame, which holds every slot: what the site's
+    /// feedback says the send does, an allocation written here, or the
+    /// helper. Where the frame goes on, the code goes to that
+    /// instruction's entry.
+    fn out(&mut self, ip: usize) -> Option<()> {
         let u = self.u;
         let bytes = u.bytes;
         let opcode = bytes[ip];
         let len = instruction_length(opcode);
         let next = ip + len;
         let d = self.depth[ip] as usize;
-        self.max_depth = self.max_depth.max(d + 1);
         let b1 = if len > 1 { bytes[ip + 1] as usize } else { 0 };
         let b2 = if len > 2 { bytes[ip + 2] as usize } else { 0 };
-        let wide = b1 | (b2 << 8);
         let (_, _, flow) = effect(u, ip)?;
-        let small = matches!(opcode, 176..=189) && u.small_fast[(opcode - 176) as usize];
-        if !small && let Ok(k) = u.sites.binary_search_by_key(&ip, |c| c.ip) {
+        if let Ok(k) = u.sites.binary_search_by_key(&ip, |c| c.ip) {
             return self.site(&u.sites[k], d, next);
         }
         match opcode {
-            // Jumps.
-            0..=31 | op::BRANCH_BACK | op::BRANCH => {
-                let Flow::Jump(target) = flow else {
-                    return None;
-                };
-                let target = self.block(target)?;
-                self.b.ins().jump(target, &[]);
-            }
-            // Branches on true and false; anything else is the helper's.
-            32..=63 | op::BRANCH_IF_TRUE | op::BRANCH_IF_FALSE => {
-                let Flow::Branch(target) = flow else {
-                    return None;
-                };
-                let on_true = matches!(opcode, 32..=47 | op::BRANCH_IF_TRUE);
-                let (taken, fall) = (self.block(target)?, self.block(next)?);
-                let v = self.load_slot(d - 1);
-                let truth = self.reg(REGS_TRUE);
-                let falsity = self.reg(REGS_FALSE);
-                let is_true = self.b.ins().icmp(IntCC::Equal, v, truth);
-                let other = self.b.create_block();
-                let (if_true, if_false) = if on_true {
-                    (taken, fall)
-                } else {
-                    (fall, taken)
-                };
-                self.b.ins().brif(is_true, if_true, &[], other, &[]);
-                self.b.switch_to_block(other);
-                self.b.seal_block(other);
-                let is_false = self.b.ins().icmp(IntCC::Equal, v, falsity);
-                let slow = self.b.create_block();
-                self.b.ins().brif(is_false, if_false, &[], slow, &[]);
-                self.b.switch_to_block(slow);
-                self.b.seal_block(slow);
-                self.b.set_cold_block(slow);
-                // A non-boolean: where the frame goes then is not known here.
-                self.step(ip, d, None)?;
-            }
-            112..=119 | op::PUSH_PARAMETER => {
-                let p = if opcode == op::PUSH_PARAMETER {
-                    b1
-                } else {
-                    (opcode & 7) as usize
-                };
-                // Parameter p of n is n - p words past the first.
-                let count = self.b.use_var(self.arg_count);
-                let ok =
-                    self.b
-                        .ins()
-                        .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, count, p as i64);
-                let (fast, slow) = (self.b.create_block(), self.b.create_block());
-                if p == 0 {
-                    self.b.ins().jump(slow, &[]);
-                } else {
-                    self.b.ins().brif(ok, fast, &[], slow, &[]);
-                }
-                self.b.switch_to_block(slow);
-                self.b.seal_block(slow);
-                self.b.set_cold_block(slow);
-                self.step(ip, d, Some(next))?;
-                self.b.switch_to_block(fast);
-                self.b.seal_block(fast);
-                let args = self.b.use_var(self.args);
-                let v = self.b.ins().load(I64, Self::flags(), args, -(8 * p as i32));
-                self.store_slot(d, v);
-                self.next(next)?;
-            }
-            120..=127 | op::PUSH_LOCAL => {
-                let i = self.local(opcode, op::PUSH_LOCAL, b1, d)?;
-                let v = self.load_slot(i);
-                self.store_slot(d, v);
-                self.next(next)?;
-            }
-            128..=135 | op::POP_INTO_LOCAL => {
-                let i = self.local(opcode, op::POP_INTO_LOCAL, b1, d - 1)?;
-                let v = self.load_slot(d - 1);
-                self.store_slot(i, v);
-                self.next(next)?;
-            }
-            136..=143 | op::STORE_INTO_LOCAL => {
-                let i = self.local(opcode, op::STORE_INTO_LOCAL, b1, d)?;
-                let v = self.load_slot(d - 1);
-                self.store_slot(i, v);
-                self.next(next)?;
-            }
-            144..=151 | op::PUSH_LITERAL => {
-                let i = if opcode == op::PUSH_LITERAL {
-                    wide
-                } else {
-                    (opcode & 7) as usize
-                };
-                if i >= u.literal_count {
-                    return None;
-                }
-                let literals = self.frame_field(u.frame.literals);
-                let offset = i32::try_from(u.literal_base + 8 * i as i64).ok()?;
-                let v = self.b.ins().load(I64, Self::flags(), literals, offset);
-                self.store_slot(d, v);
-                self.next(next)?;
-            }
-            op::PUSH_NIL | op::PUSH_FALSE | op::PUSH_TRUE => {
-                let v = self.reg(match opcode {
-                    op::PUSH_NIL => REGS_NIL,
-                    op::PUSH_FALSE => REGS_FALSE,
-                    _ => REGS_TRUE,
-                });
-                self.store_slot(d, v);
-                self.next(next)?;
-            }
-            op::PUSH_SELF | op::PUSH_MIXIN => {
-                let v = self.frame_field(if opcode == op::PUSH_SELF {
-                    u.frame.receiver
-                } else {
-                    u.frame.mixin
-                });
-                self.store_slot(d, v);
-                self.next(next)?;
-            }
-            op::POP => self.next(next)?,
-            op::DUP => {
-                let v = self.load_slot(d.checked_sub(1)?);
-                self.store_slot(d, v);
-                self.next(next)?;
-            }
-            160..=163 | op::PUSH_INTEGER => {
-                let n = if opcode == op::PUSH_INTEGER {
-                    i64::from(i16::from_le_bytes([b1 as u8, b2 as u8]))
-                } else {
-                    i64::from(opcode) - 161
-                };
-                // A SmallInteger is its value shifted left by one.
-                let v = self.b.ins().iconst(I64, n << 1);
-                self.store_slot(d, v);
-                self.next(next)?;
-            }
-            // SmallInteger arithmetic and comparison, when both operands
-            // are SmallIntegers and the result is one.
-            176..=189 if u.small_fast[(opcode - 176) as usize] => {
-                let (x, y) = (self.load_slot(d - 2), self.load_slot(d - 1));
-                let both = self.b.ins().bor(x, y);
-                let tag = self.b.ins().band_imm_u(both, 1);
-                let (fast, slow) = (self.b.create_block(), self.b.create_block());
-                self.b.ins().brif(tag, slow, &[], fast, &[]);
-                self.b.switch_to_block(fast);
-                self.b.seal_block(fast);
-                let on = self.block(next)?;
-                match opcode {
-                    176 | 177 => {
-                        let (v, overflow) = if opcode == 176 {
-                            self.b.ins().sadd_overflow(x, y)
-                        } else {
-                            self.b.ins().ssub_overflow(x, y)
-                        };
-                        let store = self.b.create_block();
-                        self.b.ins().brif(overflow, slow, &[], store, &[]);
-                        self.b.switch_to_block(store);
-                        self.b.seal_block(store);
-                        self.store_slot(d - 2, v);
-                    }
-                    // `*`: the product of one operand's value and the
-                    // other as it is, if it is a SmallInteger.
-                    178 => {
-                        let a = self.b.ins().sshr_imm_u(x, 1);
-                        let low = self.b.ins().imul(a, y);
-                        let high = self.b.ins().smulhi(a, y);
-                        let sign = self.b.ins().sshr_imm_u(low, 63);
-                        let fits = self.b.ins().icmp(IntCC::Equal, high, sign);
-                        self.guard(fits, slow);
-                        self.store_slot(d - 2, low);
-                    }
-                    // `//` and `\\`, which round down: for a divisor
-                    // other than 0 and -1 (whose quotient may not be a
-                    // SmallInteger).
-                    179 | 180 => {
-                        let zero = self.b.ins().icmp_imm_u(IntCC::NotEqual, y, 0);
-                        self.guard(zero, slow);
-                        let minus = self.b.ins().icmp_imm_s(IntCC::NotEqual, y, -2);
-                        self.guard(minus, slow);
-                        // The remainder of the operands as they are is
-                        // that of their values, as a SmallInteger.
-                        let r = self.b.ins().srem(x, y);
-                        let signs = self.b.ins().bxor(r, y);
-                        let differ = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, signs, 0);
-                        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
-                        let down = self.b.ins().band(differ, some);
-                        let v = if opcode == 179 {
-                            let q = self.b.ins().sdiv(x, y);
-                            let lower = self.b.ins().iadd_imm_s(q, -1);
-                            let q = self.b.ins().select(down, lower, q);
-                            self.b.ins().ishl_imm_u(q, 1)
-                        } else {
-                            let other = self.b.ins().iadd(r, y);
-                            self.b.ins().select(down, other, r)
-                        };
-                        self.store_slot(d - 2, v);
-                    }
-                    // `<<` by 0 to 62 bits, if nothing is lost.
-                    181 => {
-                        let within =
-                            self.b
-                                .ins()
-                                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, y, 2 * 62);
-                        self.guard(within, slow);
-                        let by = self.b.ins().ushr_imm_u(y, 1);
-                        let v = self.b.ins().ishl(x, by);
-                        let back = self.b.ins().sshr(v, by);
-                        let kept = self.b.ins().icmp(IntCC::Equal, back, x);
-                        self.guard(kept, slow);
-                        self.store_slot(d - 2, v);
-                    }
-                    // `>>` of a SmallInteger that is not negative, by 0
-                    // to 63 bits.
-                    182 => {
-                        let positive =
-                            self.b
-                                .ins()
-                                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, x, 0);
-                        self.guard(positive, slow);
-                        let within =
-                            self.b
-                                .ins()
-                                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, y, 2 * 63);
-                        self.guard(within, slow);
-                        let by = self.b.ins().ushr_imm_u(y, 1);
-                        // The value of the receiver, shifted: at most 62
-                        // bits, so by 63 it is 0.
-                        let a = self.b.ins().ushr_imm_u(x, 1);
-                        let a = self.b.ins().ushr(a, by);
-                        let v = self.b.ins().ishl_imm_u(a, 1);
-                        self.store_slot(d - 2, v);
-                    }
-                    183 => {
-                        let v = self.b.ins().band(x, y);
-                        self.store_slot(d - 2, v);
-                    }
-                    184 => {
-                        let v = self.b.ins().bor(x, y);
-                        self.store_slot(d - 2, v);
-                    }
-                    _ => {
-                        let condition = match opcode {
-                            185 => IntCC::SignedLessThan,
-                            186 => IntCC::SignedGreaterThan,
-                            187 => IntCC::SignedLessThanOrEqual,
-                            188 => IntCC::SignedGreaterThanOrEqual,
-                            _ => IntCC::Equal,
-                        };
-                        let test = self.b.ins().icmp(condition, x, y);
-                        let truth = self.reg(REGS_TRUE);
-                        let falsity = self.reg(REGS_FALSE);
-                        let v = self.b.ins().select(test, truth, falsity);
-                        self.store_slot(d - 2, v);
-                    }
-                }
-                self.b.ins().jump(on, &[]);
-                // Other operands: what the site's feedback says the send
-                // does for them, if it says anything; else the helper.
-                self.b.switch_to_block(slow);
-                self.b.seal_block(slow);
-                match u.sites.binary_search_by_key(&ip, |c| c.ip) {
-                    Ok(k) => self.site(&u.sites[k], d, next)?,
-                    Err(_) => {
-                        self.b.set_cold_block(slow);
-                        self.step(ip, d, Some(next))?;
-                    }
-                }
-            }
-            // A return from the frame: the result goes where the receiver
-            // was and the frame is popped here. An activation that names
-            // the frame is told the frame is gone.
-            op::RETURN_NIL
-            | op::RETURN_FALSE
-            | op::RETURN_TRUE
-            | op::RETURN_SELF
-            | op::RETURN_TOP => {
-                let f = Self::flags();
-                let o = u.object;
-                let frame = self.b.use_var(self.frame);
-                let activation = self.b.ins().load(I64, f, frame, u.frame.activation);
-                let (retire, pop) = (self.b.create_block(), self.b.create_block());
-                self.b.ins().brif(activation, retire, &[], pop, &[]);
-                self.b.switch_to_block(retire);
-                self.b.seal_block(retire);
-                // SmallInteger -1.
-                let gone = self.b.ins().iconst(I64, -2);
-                self.b
-                    .ins()
-                    .store(f, gone, activation, o.slots + 8 * o.activation_frame as i32);
-                self.b.ins().jump(pop, &[]);
-                self.b.switch_to_block(pop);
-                self.b.seal_block(pop);
-                let result = match opcode {
-                    op::RETURN_NIL => self.reg(REGS_NIL),
-                    op::RETURN_FALSE => self.reg(REGS_FALSE),
-                    op::RETURN_TRUE => self.reg(REGS_TRUE),
-                    op::RETURN_SELF => self.frame_field(u.frame.receiver),
-                    _ => self.load_slot(d.checked_sub(1)?),
-                };
-                let bp = self.b.ins().load(I64, f, frame, u.frame.bp);
-                let stack = self.reg(REGS_STACK);
-                let bp8 = self.b.ins().ishl_imm_u(bp, 3);
-                let at = self.b.ins().iadd(stack, bp8);
-                self.b.ins().store(f, result, at, 0);
-                let sp = self.b.ins().iadd_imm_s(bp, 1);
-                self.b.ins().store(f, sp, self.regs, REGS_SP);
-                let below = self.b.ins().iadd_imm_s(frame, -i64::from(u.frame.size));
-                self.b.ins().store(f, below, self.regs, REGS_FRAME);
-                let returned = self.b.ins().iconst(I64, RETURNED as i64);
-                self.b.ins().return_(&[returned]);
-            }
             // A local kept in an Array that closures share: read or
             // written there, if it is an Array (that may be written) with
             // that element.
@@ -2998,16 +3064,6 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.seal_block(done);
     }
 
-    /// The local an instruction names, which must be below the operands.
-    fn local(&self, opcode: u8, long: u8, b1: usize, limit: usize) -> Option<usize> {
-        let i = if opcode == long {
-            b1
-        } else {
-            (opcode & 7) as usize
-        };
-        (i < limit).then_some(i)
-    }
-
     fn next(&mut self, next: usize) -> Option<()> {
         let target = self.block(next)?;
         self.b.ins().jump(target, &[]);
@@ -3250,10 +3306,60 @@ mod tests {
     }
 
     #[test]
+    fn the_graph_ends_a_block_where_the_frame_is_needed() {
+        // local 0 + local 1, returned.
+        let u = unit(&[120, 121, 176, op::RETURN_TOP], 2);
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        assert_eq!(g.blocks.len(), 2);
+        // The sum is of the two locals as the block found them; nothing
+        // is pushed.
+        let (x, y) = (Value::Param(0), Value::Param(1));
+        assert_eq!(g.nodes.len(), 1);
+        assert_eq!(g.nodes[0].op, Op::Small { k: 0, x, y });
+        // Operands that are not SmallIntegers: the send happens on the
+        // frame, which must be given the two operands.
+        let state = g.nodes[0].state.as_ref().expect("a state");
+        assert_eq!((state.ip, &state.slots[..]), (2, &[x, y, x, y][..]));
+        let first = &g.blocks[0];
+        let dirty: Vec<bool> = (0..4).map(|k| first.dirty(k, state.slots[k])).collect();
+        assert_eq!(dirty, [false, false, true, true]);
+        assert_eq!(first.live, [true, true]);
+        // The return takes the sum, in a register or from the frame, and
+        // neither local.
+        let last = &g.blocks[1];
+        assert_eq!((last.ip, &last.live[..]), (3, &[false, false, true][..]));
+        assert_eq!(last.clean, [true, true, false]);
+        assert!(matches!(
+            last.end,
+            End::Return(Answer::Value(Value::Param(2)))
+        ));
+        // The pushes are not entries; the blocks' first instructions are.
+        let entries: Vec<bool> = (0..4).map(|ip| g.entry(ip)).collect();
+        assert_eq!(entries, [true, false, false, true]);
+    }
+
+    #[test]
+    fn the_graph_carries_a_local_around_a_loop() {
+        // local 0 := local 0 + 1, for ever.
+        let u = unit(&[120, 162, 176, 128, 5], 1);
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        assert_eq!(g.blocks.len(), 2);
+        // The loop's head takes the local, which the frame does not hold
+        // once the loop has turned: the store was to a register.
+        assert_eq!(g.blocks[0].live, [true]);
+        assert_eq!(g.blocks[0].clean, [false]);
+        // The store takes the sum and passes it on as the local.
+        assert_eq!(g.blocks[1].live, [false, true]);
+        assert_eq!(g.blocks[1].out, [Value::Param(1)]);
+        assert!(matches!(g.blocks[1].end, End::Jump(0)));
+    }
+
+    #[test]
     fn straight_line_code_runs() {
         let Some(mut jit) = Jit::new() else { return };
-        // local0 := 3 + 4; then (local0 < 10) leaves true on the stack; the
-        // return is the helper's, which here stops the code.
+        // local0 := 3 + 4; then (local0 < 10) is returned to where the
+        // frame's receiver was: word 0 of the stack. The local is never
+        // written to the frame, which nothing reads after the return.
         let code = [
             op::PUSH_INTEGER,
             3,
@@ -3276,9 +3382,9 @@ mod tests {
         let mut frame = [0u64; 12];
         frame[5] = 2;
         let mut regs = regs(&mut stack, &mut frame);
-        (c.entry)(&mut regs, 0);
-        assert_eq!(stack[2], 7 << 1);
-        assert_eq!(stack[3], 103);
+        assert_eq!((c.entry)(&mut regs, 0), RETURNED);
+        assert_eq!(stack[0], 103);
+        assert_eq!(stack[2], 0);
     }
 
     /// The instruction the helper was first called at.
