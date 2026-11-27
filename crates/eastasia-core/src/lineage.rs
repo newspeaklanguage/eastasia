@@ -65,6 +65,11 @@ impl Lineages {
         }
     }
 
+    /// Every mixin of every lineage, with repeats.
+    pub fn mixins(&self) -> impl Iterator<Item = Value> + '_ {
+        self.chains.iter().flatten().copied()
+    }
+
     /// The number of lineages.
     pub fn len(&self) -> usize {
         self.chains.len() - self.free.len() - self.limbo.len()

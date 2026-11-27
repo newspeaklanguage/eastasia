@@ -1800,6 +1800,22 @@ impl Heap {
         self.lineage_of_class(class)
     }
 
+    /// Whether `mixin` is in a lineage: a class that applies it has had
+    /// an instance, so a lookup may have read it.
+    pub fn mixin_in_lineage(&self, mixin: Value) -> bool {
+        self.lineages.mixins().any(|m| m == mixin)
+    }
+
+    /// Whether `method` is among the methods of a mixin that is in a
+    /// lineage: a lookup may have read it.
+    pub fn method_in_lineage(&self, method: Value) -> bool {
+        self.lineages.mixins().any(|m| {
+            self.mixin(m)
+                .and_then(|m| self.array_elements(m.methods()))
+                .is_some_and(|methods| methods.contains(&method))
+        })
+    }
+
     /// The mixins of lineage `id`, a class's own first.
     pub fn lineage_chain(&self, id: u32) -> &[Value] {
         self.lineages.chain(id)

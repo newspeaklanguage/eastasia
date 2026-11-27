@@ -186,6 +186,19 @@ fn jit_report(vm: &Vm) {
         eprintln!(
             "eastasia: {compiled} methods compiled ({bytes} bytes), {again} of them again, {declined} declined; {entries} entries from the loop, {steps} helper calls, {resumes} resumed"
         );
+        let names = [
+            "commit",
+            "lineages refreshed",
+            "method header",
+            "method bytecode",
+            "method or mixin slot",
+            "lineage released",
+        ];
+        for (name, (times, codes)) in names.iter().zip(vm.jit_causes()) {
+            if times != 0 {
+                eprintln!("eastasia: discarded for {name}: {times} times, {codes} methods' code");
+            }
+        }
         for (what, n) in vm.jit_profile().into_iter().take(40) {
             eprintln!("eastasia: {n:>12}  {what}");
         }

@@ -568,6 +568,9 @@ pub struct Vm {
     jit_mega_sites: u32,
     /// Whether `jit_news` and the headers in the registers are current.
     jit_fresh: bool,
+    /// Per cause of a discard of compiled code: how often, and how many
+    /// methods' code went.
+    jit_causes: [(u64, u64); 6],
 }
 
 /// Which collection [`Vm::collect`] runs.
@@ -703,6 +706,7 @@ impl Vm {
             jit_megas: alloc::vec![crate::jit::Mega::NONE; crate::jit::MEGAS].into_boxed_slice(),
             jit_mega_sites: 0,
             jit_fresh: false,
+            jit_causes: [(0, 0); 6],
         }
     }
 
@@ -710,10 +714,42 @@ impl Vm {
     /// changes program objects, and reloads what each frame keeps of its
     /// method (its literals and mixin), which such a change may also move.
     /// The program changed: what was looked up or learned may be wrong.
-    fn program_changed(&mut self) {
+    fn program_changed(&mut self, why: usize) {
         self.feedback_epoch += 1;
-        self.jit_discard();
+        self.jit_discard(why);
         self.flush_lookup_cache();
+    }
+
+    /// Whether a change to the method or mixin `v` may be one that
+    /// something looked up, learned or compiled depends on. It is not
+    /// while `v` is being built: unfrozen, and
+    /// - a mixin in no lineage: lookups read the mixins of the classes of
+    ///   the objects they meet, which are all in lineages;
+    /// - a method that is not among the methods of such a mixin, has not
+    ///   run, has no compiled code and is in no frame.
+    fn program_knows(&self, v: Value) -> bool {
+        if self.heap.flags(v) & FROZEN != 0 || self.heap.lineages_stale() {
+            return true;
+        }
+        match self.heap.format(v) {
+            Some(Format::Mixin) => self.heap.mixin_in_lineage(v),
+            Some(Format::Method) => {
+                let untouched = self
+                    .heap
+                    .method(v)
+                    .and_then(|m| self.heap.codes.get(m.code_index() as usize))
+                    .is_some_and(|e| {
+                        e.jit == 0
+                            && e.feedback.is_none()
+                            && e.invocations == 0
+                            && e.back_edges == 0
+                    });
+                !untouched
+                    || self.frames.iter().any(|f| f.method == v)
+                    || self.heap.method_in_lineage(v)
+            }
+            _ => true,
+        }
     }
 
     fn flush_lookup_cache(&mut self) {
@@ -1791,6 +1827,14 @@ impl Vm {
         self.jit_threshold = if self.jit.is_some() { threshold } else { 0 };
     }
 
+    /// How often compiled code was discarded and how many methods' code
+    /// went, by cause: a commit, lineages refreshed, a method's header
+    /// set, its bytecode set, a slot of a method or mixin stored, a
+    /// lineage released.
+    pub fn jit_causes(&self) -> [(u64, u64); 6] {
+        self.jit_causes
+    }
+
     /// What the compiler did, for a report: methods compiled, bytes of
     /// code, methods declined, entries from the loop, helper calls,
     /// callers that went on after their callee left, and methods compiled
@@ -1812,7 +1856,9 @@ impl Vm {
     /// Discards every compiled method (the program changed). Their code
     /// stays mapped: frames may be in it, and they leave at their next
     /// call out, by the epoch.
-    fn jit_discard(&mut self) {
+    fn jit_discard(&mut self, why: usize) {
+        self.jit_causes[why].0 += 1;
+        self.jit_causes[why].1 += self.jit_codes.len() as u64;
         self.jit_fresh = false;
         // Lineages and the indexes of code may now mean something else.
         self.jit_megas.fill(crate::jit::Mega::NONE);
@@ -1840,7 +1886,7 @@ impl Vm {
             return None;
         }
         if self.heap.lineage_releases != self.jit_releases {
-            self.jit_discard();
+            self.jit_discard(5);
             self.jit_releases = self.heap.lineage_releases;
         }
         let f = self.frames.last()?;
@@ -3118,7 +3164,7 @@ impl Vm {
         // Headers must say what the classes now are.
         if self.heap.lineages_stale() {
             self.heap.refresh_lineages();
-            self.program_changed();
+            self.program_changed(1);
         }
         let hit = match self.cached(rule, selector, receiver, mixin) {
             Some(e) => {
@@ -3874,6 +3920,13 @@ impl Vm {
         if native == Native::MethodBytecodePut {
             self.pin_code_of(receiver);
         }
+        // Setting the bytecode makes the method's entry anew.
+        let compiled = native == Native::MethodBytecodePut
+            && self
+                .heap
+                .method(receiver)
+                .and_then(|m| self.heap.codes.get(m.code_index() as usize))
+                .is_none_or(|e| e.jit != 0);
         let outcome = {
             let mut ctx = NativeContext {
                 heap: &mut self.heap,
@@ -3888,12 +3941,12 @@ impl Vm {
                 &mut ctx,
             )
         };
-        if native == Native::MethodHeaderPut {
-            self.program_changed();
+        if native == Native::MethodHeaderPut && self.program_knows(receiver) {
+            self.program_changed(2);
         }
         // New bytecode: what was compiled from the old is not the method's.
-        if native == Native::MethodBytecodePut {
-            self.jit_discard();
+        if native == Native::MethodBytecodePut && compiled {
+            self.jit_discard(3);
         }
         // Rule Native-Answer, the common case, without copying the arguments.
         if let Outcome::Answer(v) = outcome {
@@ -4633,8 +4686,8 @@ impl Vm {
             Some(Format::Method | Format::Mixin)
         );
         let stored = self.store_slot_unflushed(receiver, index, value);
-        if stored && program {
-            self.program_changed();
+        if stored && program && self.program_knows(receiver) {
+            self.program_changed(4);
         }
         stored
     }
@@ -4892,8 +4945,8 @@ impl Vm {
                     };
                     natives::invoke(native, receiver, &args, &mut ctx)
                 };
-                if native == Native::MethodHeaderPut {
-                    self.program_changed();
+                if native == Native::MethodHeaderPut && self.program_knows(receiver) {
+                    self.program_changed(2);
                 }
                 let outcome = match outcome {
                     Outcome::Frame(op) => self.frame_native(op, receiver, &args),
@@ -5436,7 +5489,7 @@ impl Vm {
             }
         }
         self.program_version += 1;
-        self.program_changed();
+        self.program_changed(0);
         Ok(())
     }
 
