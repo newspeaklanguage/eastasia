@@ -213,3 +213,130 @@ fn a_commit_that_replaces_a_method_is_seen_by_a_send_that_found_the_old_one() {
     assert_eq!(call_commit_call(0), ["old", "new"]);
     assert_eq!(call_commit_call(1), ["old", "new"]);
 }
+
+#[test]
+fn compiled_code_does_not_take_a_new_lineage_for_one_whose_id_it_had() {
+    // `fooOf: holder` is `self garbageCollect. ^(self instantiate:
+    // (holder at: 1)) foo`. The loop looks for compiled code after a
+    // collection, so from its second activation the send of `foo` runs
+    // compiled, for the lineage of A's instances. A's `foo` answers the
+    // receiver, which compiled code does in line once it has tested the
+    // lineage. Then A dies; the collection in the next activation
+    // releases its lineage's id, and B's first instance takes it. The
+    // compiled send must not do for a B what A's `foo` does.
+    let mut k = kernel();
+    let object = k.b.object;
+    for (selector, native) in [
+        ("instantiate:", Native::VmInstantiate),
+        ("garbageCollect", Native::VmGarbageCollect),
+    ] {
+        k.b.method(object, selector, Access::Public, MethodSpec::Native(native));
+    }
+    let array = k.b.role(Role::ArrayClass).unwrap();
+    for (selector, native) in [
+        ("at:", Native::IndexedAt),
+        ("at:put:", Native::IndexedAtPut),
+    ] {
+        k.b.method(array, selector, Access::Public, MethodSpec::Native(native));
+    }
+    let class_a = k.b.define_class("A", object);
+    k.b.method(class_a, "foo", Access::Public, MethodSpec::ReturnSelf(0));
+    let class_b = k.b.define_class("B", object);
+    let literal = k.b.string("b");
+    k.b.method(
+        class_b,
+        "foo",
+        Access::Public,
+        MethodSpec::Bytecode {
+            args: 0,
+            locals: 0,
+            code: {
+                let mut a = Assembler::new();
+                a.push_literal(0).return_top();
+                a.finish()
+            },
+            literals: vec![literal],
+        },
+    );
+    let holder_a = k.b.array(vec![class_a]);
+    let holder_b = k.b.array(vec![class_b]);
+    let one = Value::small_integer(1).unwrap();
+    let literals = vec![
+        k.b.string("garbageCollect"),
+        k.b.string("instantiate:"),
+        k.b.string("at:"),
+        one,
+        k.b.string("foo"),
+    ];
+    k.b.method(
+        k.entry_class,
+        "fooOf:",
+        Access::Public,
+        MethodSpec::Bytecode {
+            args: 1,
+            locals: 0,
+            code: {
+                let mut a = Assembler::new();
+                a.byte(op::PUSH_SELF)
+                    .send(SendKind::Ordinary, 0, 0)
+                    .byte(op::POP)
+                    .byte(op::PUSH_SELF)
+                    .push_parameter(1)
+                    .push_literal(3)
+                    .send(SendKind::Ordinary, 2, 1)
+                    .send(SendKind::Ordinary, 1, 1)
+                    .send(SendKind::Ordinary, 4, 0)
+                    .return_top();
+                a.finish()
+            },
+            literals,
+        },
+    );
+    let literals = vec![
+        k.b.string("print:"),
+        k.b.string("fooOf:"),
+        holder_a,
+        holder_b,
+        k.b.string("at:put:"),
+        one,
+    ];
+    let mut a = Assembler::new();
+    for _ in 0..4 {
+        a.byte(op::PUSH_SELF)
+            .push_literal(2)
+            .send(SendKind::Ordinary, 1, 1)
+            .byte(op::POP);
+    }
+    // holderA at: 1 put: nil. vm print: (self fooOf: holderB).
+    a.push_literal(2)
+        .push_literal(5)
+        .byte(op::PUSH_NIL)
+        .send(SendKind::Ordinary, 4, 2)
+        .byte(op::POP)
+        .push_parameter(VM)
+        .byte(op::PUSH_SELF)
+        .push_literal(3)
+        .send(SendKind::Ordinary, 1, 1)
+        .send(SendKind::Ordinary, 0, 1)
+        .byte(op::RETURN_NIL);
+    k.b.method(
+        k.entry_class,
+        "main:args:",
+        Access::Public,
+        MethodSpec::Bytecode {
+            args: 2,
+            locals: 0,
+            code: a.finish(),
+            literals,
+        },
+    );
+    let (heap, roles) = k.b.finish();
+    let mut vm = Vm::new(heap, roles);
+    vm.set_jit_threshold(2);
+    // A send site notes only methods that are old.
+    vm.collect_garbage();
+    let mut host = TestHost::default();
+    let result = vm.run(&mut host, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(host.printed, ["b"]);
+}

@@ -1875,6 +1875,14 @@ impl Heap {
         ids
     }
 
+    /// The lineage ids released by collections since this was last asked,
+    /// sorted.
+    pub(crate) fn take_released_lineages(&mut self) -> Vec<u32> {
+        let mut ids = self.lineages.take_released();
+        ids.sort_unstable();
+        ids
+    }
+
     /// The mixins of lineage `id`, a class's own first.
     pub fn lineage_chain(&self, id: u32) -> &[Value] {
         self.lineages.chain(id)

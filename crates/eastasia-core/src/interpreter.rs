@@ -556,7 +556,7 @@ pub struct Vm {
     /// Advanced when compiled code is discarded: code entered before then
     /// must not go on.
     jit_epoch: u64,
-    /// The heap's `lineage_releases` when the oldest compiled code was made.
+    /// The heap's `lineage_releases` when released ids were last seen to.
     jit_releases: u64,
     /// Entries into compiled code from the loop, and helper calls.
     jit_entries: u64,
@@ -742,17 +742,26 @@ impl Vm {
                 feedback.forget(gone);
             }
         }
-        self.jit_causes[0].0 += 1;
+        self.jit_invalidate(touched, 0);
+        // Objects were forwarded: what a site noted for a class is void.
+        self.moves = self.moves.wrapping_add(1);
+        self.flush_lookup_cache();
+    }
+
+    /// Discards the compiled code that relies on one of the lineages
+    /// `gone` (sorted), for cause `why`, and what megamorphic sites noted.
+    fn jit_invalidate(&mut self, gone: &[u32], why: usize) {
+        self.jit_causes[why].0 += 1;
         self.jit_megas.fill(crate::jit::Mega::NONE);
         let mut any = false;
         for i in 0..self.jit_about.len() {
             let (index, deps, valid) = &mut self.jit_about[i];
-            if !*valid || !deps.iter().any(|&d| gone(d)) {
+            if !*valid || !deps.iter().any(|d| gone.binary_search(d).is_ok()) {
                 continue;
             }
             *valid = false;
             any = true;
-            self.jit_causes[0].1 += 1;
+            self.jit_causes[why].1 += 1;
             let entry = &mut self.heap.codes[*index];
             if entry.jit == i as i64 + 1 {
                 entry.jit = 0;
@@ -763,9 +772,17 @@ impl Vm {
         if any {
             self.jit_changes += 1;
         }
-        // Objects were forwarded: what a site noted for a class is void.
-        self.moves = self.moves.wrapping_add(1);
-        self.flush_lookup_cache();
+    }
+
+    /// After a collection released lineage ids, which may come to name
+    /// other lineages: the compiled code that names one goes. (The heap
+    /// has cleaned the feedback, and the lookup cache is flushed.)
+    fn lineages_released(&mut self) {
+        if self.heap.lineage_releases != self.jit_releases {
+            self.jit_releases = self.heap.lineage_releases;
+            let gone = self.heap.take_released_lineages();
+            self.jit_invalidate(&gone, 5);
+        }
     }
 
     /// Whether the compiled code that was given `token` when it was
@@ -1204,6 +1221,7 @@ impl Vm {
             *v = fwd.forward(*v);
         }
         self.jit_forward_targets(&fwd);
+        self.lineages_released();
         // Pinned code goes once no frame runs any of it.
         if !self.pinned_codes.is_empty() && self.frames.iter().all(|f| f.code == 0) {
             self.pinned_codes.clear();
@@ -1956,10 +1974,7 @@ impl Vm {
         if self.heap.lineages_stale() {
             return None;
         }
-        if self.heap.lineage_releases != self.jit_releases {
-            self.jit_discard(5);
-            self.jit_releases = self.heap.lineage_releases;
-        }
+        self.lineages_released();
         let f = self.frames.last()?;
         if f.code != 0 || f.site_code == 0 {
             return None;

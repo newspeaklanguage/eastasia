@@ -30,6 +30,9 @@ pub struct Lineages {
     /// The lineages made since the last collection: only their mixins can
     /// be young.
     recent: Vec<u32>,
+    /// The ids that may be given out again and were not yet reported
+    /// ([`Lineages::take_released`]).
+    released: Vec<u32>,
 }
 
 impl Lineages {
@@ -78,6 +81,12 @@ impl Lineages {
             .map(|(i, c)| (i as u32 + 1, c.as_slice()))
     }
 
+    /// The ids released since this was last asked: each may now come to
+    /// name another lineage, so nothing may go on naming it.
+    pub(crate) fn take_released(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.released)
+    }
+
     /// The number of lineages.
     pub fn len(&self) -> usize {
         self.chains.len() - self.free.len() - self.limbo.len()
@@ -110,6 +119,7 @@ impl Lineages {
     ) {
         let recent = core::mem::take(&mut self.recent);
         if release {
+            self.released.extend_from_slice(&self.limbo);
             self.free.append(&mut self.limbo);
         }
         let ids: Vec<u32> = if all {
@@ -136,6 +146,7 @@ impl Lineages {
                 None => {
                     chain.clear();
                     if release {
+                        self.released.push(id);
                         self.free.push(id);
                     } else {
                         self.limbo.push(id);
