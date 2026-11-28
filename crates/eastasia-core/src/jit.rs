@@ -1040,6 +1040,11 @@ struct Emitter<'a, 'u> {
     /// For each scope that is an inlined method, once the code that goes
     /// to it is generated: the serial number its frame would have.
     serials: Vec<Option<ir::Value>>,
+    /// For each block of an inlined method that follows a send: where
+    /// the code comes back to it from the stack, after a call.
+    stubs: Vec<Option<ir::Block>>,
+    /// The operand depths of each inlined method's instructions, by scope.
+    inner: Vec<Vec<u16>>,
     regs: ir::Value,
     /// The address of the frame's first local.
     base: Variable,
@@ -1102,6 +1107,30 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 main
             })
             .collect();
+        let mut stubs = vec![None; graph.blocks.len()];
+        for block in graph.blocks.iter().filter(|block| block.scope != 0) {
+            let Some(node) = block.nodes.clone().last().map(|id| &graph.nodes[id]) else {
+                continue;
+            };
+            if let (Op::Send { .. } | Op::Small { .. }, Some(state)) = (node.op, &node.state)
+                && let Some(callee) = graph.scopes[block.scope].inline.and_then(|k| u.callee(k))
+            {
+                let next = state.ip + instruction_length(callee.bytes[state.ip]);
+                if let Some(after) = graph.block_at(block.scope, next) {
+                    stubs[after].get_or_insert_with(|| b.create_block());
+                }
+            }
+        }
+        let inner = graph
+            .scopes
+            .iter()
+            .map(|s| {
+                s.inline
+                    .and_then(|k| u.callee(k))
+                    .and_then(|callee| depths(&callee))
+                    .unwrap_or_default()
+            })
+            .collect();
         Emitter {
             b,
             u,
@@ -1110,6 +1139,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
             blocks,
             posts,
             mains,
+            stubs,
+            inner,
             values: vec![None; graph.nodes.len()],
             params: Vec::new(),
             send: None,
@@ -1345,22 +1376,16 @@ impl<'a, 'u> Emitter<'a, 'u> {
         Some(())
     }
 
-    /// Leaves the block for the instruction of `state`, which the stack
-    /// already holds. In the method compiled: the helper runs the
-    /// instruction, and the code goes on at `next` if the helper lets it.
-    /// In an inlined method: its frame is pushed, as the interpreter
-    /// would have pushed it at the send, and the code leaves to the
-    /// interpreter, which runs the instruction (an uncommon trap).
-    fn trap(&mut self, block: &Block, state: &State, next: Option<usize>) -> Option<()> {
-        if block.scope == 0 {
-            return self.step(state.ip, state.slots.len(), next);
-        }
+    /// Writes the frame of the inlined method of `scope` above the
+    /// frame's, as the interpreter would have pushed it at the send, at
+    /// instruction `ip`, and answers where. The frame is not yet the top
+    /// one.
+    fn record(&mut self, scope: usize, receiver: ir::Value, ip: usize) -> Option<ir::Value> {
         let (u, graph) = (self.u, self.graph);
         let (f, fl) = (Self::flags(), u.frame);
-        let scope = &graph.scopes[block.scope];
+        let serial = (*self.serials.get(scope)?)?;
+        let scope = &graph.scopes[scope];
         let code = u.inlines.get(scope.inline?)?.code;
-        let receiver = self.val(*state.slots.get(scope.bp)?)?;
-        let serial = (*self.serials.get(block.scope)?)?;
         let at = |field: i64| {
             i32::try_from(i64::try_from(code).ok()?.checked_mul(TARGET_SIZE)? + field).ok()
         };
@@ -1382,7 +1407,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
             .b
             .ins()
             .iconst(ir::types::I32, i64::try_from(code + 1).ok()?);
-        let ip = self.b.ins().iconst(I64, state.ip as i64);
+        let ip = self.b.ins().iconst(I64, ip as i64);
         for (v, offset) in [
             (serial, fl.serial),
             (method, fl.method),
@@ -1400,18 +1425,62 @@ impl<'a, 'u> Emitter<'a, 'u> {
         ] {
             self.b.ins().store(f, v, callee, offset);
         }
+        Some(callee)
+    }
+
+    /// Leaves the block for the instruction of `state`, which the stack
+    /// already holds. In the method compiled: the helper runs the
+    /// instruction, and the code goes on at `next` if the helper lets it.
+    /// In an inlined method: its frame is pushed, as the interpreter
+    /// would have pushed it at the send. With a `next`, the helper runs
+    /// the instruction there and the code goes on, the frame taken off
+    /// again; with none, the code leaves to the interpreter, which runs
+    /// the instruction (an uncommon trap, and counted).
+    fn trap(&mut self, block: &Block, state: &State, next: Option<usize>) -> Option<()> {
+        if block.scope == 0 {
+            return self.step(state.ip, state.slots.len(), next);
+        }
+        let u = self.u;
+        let f = Self::flags();
+        let scope = &self.graph.scopes[block.scope];
+        let receiver = self.val(*state.slots.get(scope.bp)?)?;
+        let callee = self.record(block.scope, receiver, state.ip)?;
+        let ip = self.b.ins().iconst(I64, state.ip as i64);
         self.b.ins().store(f, callee, self.regs, REGS_FRAME);
-        let helper = self.b.ins().iconst(I64, u.trap as usize as i64);
         let depth = self
             .b
             .ins()
             .iconst(I64, state.slots.len().checked_sub(scope.base)? as i64);
-        let index = self.b.ins().iconst(I64, u.index as i64);
-        self.b
-            .ins()
-            .call_indirect(self.step_signature, helper, &[self.regs, ip, depth, index]);
-        self.b.ins().jump(self.leave, &[]);
-        Some(())
+        match next {
+            // The helper runs the instruction in the method's frame, and
+            // the code goes on if the helper lets it.
+            Some(next) => {
+                let helper = self.b.ins().iconst(I64, u.step as usize as i64);
+                let expected = self.b.ins().iconst(I64, next as i64);
+                let call = self.b.ins().call_indirect(
+                    self.step_signature,
+                    helper,
+                    &[self.regs, ip, depth, expected],
+                );
+                let status = self.b.inst_results(call)[0];
+                let on = self.b.create_block();
+                self.b.ins().brif(status, self.leave, &[], on, &[]);
+                self.b.switch_to_block(on);
+                self.b.seal_block(on);
+                self.back(block.scope, next)
+            }
+            None => {
+                let helper = self.b.ins().iconst(I64, u.trap as usize as i64);
+                let index = self.b.ins().iconst(I64, u.index as i64);
+                self.b.ins().call_indirect(
+                    self.step_signature,
+                    helper,
+                    &[self.regs, ip, depth, index],
+                );
+                self.b.ins().jump(self.leave, &[]);
+                Some(())
+            }
+        }
     }
 
     /// The send being generated goes to the method inlined for the case
@@ -1469,6 +1538,16 @@ impl<'a, 'u> Emitter<'a, 'u> {
             if !graph.warm[block.ip] {
                 self.b.set_cold_block(stub);
             }
+            let mut args: Vec<ir::BlockArg> = Vec::new();
+            for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
+                args.push(self.load_slot(k).into());
+            }
+            self.b.ins().jump(main, &args);
+        }
+        // An inlined method's block after a send: from the stack, when the
+        // send called.
+        if let Some(stub) = self.stubs[index] {
+            self.b.switch_to_block(stub);
             let mut args: Vec<ir::BlockArg> = Vec::new();
             for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
                 args.push(self.load_slot(k).into());
@@ -2414,8 +2493,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let target = self.b.ins().iadd(targets, offset);
         let site_code = self.b.ins().iadd_imm_s(a, 1);
         let site_code = self.b.ins().ireduce(ir::types::I32, site_code);
-        let slow = self.frame()?;
-        self.call_at(s, key, target, site_code, Err(locals), d, next, slow)
+        self.calling(d, |e, d, slow| {
+            e.call_at(s, key, target, site_code, Err(locals), d, next, slow)
+        })
     }
 
     /// The object enclosing `key` (whose first header word is `header`)
@@ -2519,12 +2599,6 @@ impl<'a, 'u> Emitter<'a, 'u> {
         if action.on_frame() {
             let send = self.send?;
             let from = &self.graph.blocks[send.block];
-            // In an inlined method there is no frame to call from: the
-            // send leaves.
-            if from.scope != 0 {
-                self.b.ins().jump(slow, &[]);
-                return Some(());
-            }
             // A method inlined for this case: to its blocks.
             if let Some(&(_, edge, scope)) = from.inlined.iter().find(|i| i.0 == send.case) {
                 return self.enter(edge, scope, slow);
@@ -2812,16 +2886,16 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 if !s.ordinary {
                     return None;
                 }
-                let slow = self.frame()?;
-                self.value(s, key, header, d, next, slow, false)
+                self.calling(d, |e, d, slow| {
+                    e.value(s, key, header, d, next, slow, false)
+                })
             }
             Action::ValueWithArguments => {
                 let header = header?;
                 if n != 1 {
                     return None;
                 }
-                let slow = self.frame()?;
-                self.value(s, key, header, d, next, slow, true)
+                self.calling(d, |e, d, slow| e.value(s, key, header, d, next, slow, true))
             }
             Action::NumArgs => {
                 if n != 0 {
@@ -2902,8 +2976,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.answer(fresh)
             }
             Action::Call { code, locals } => {
-                let slow = self.frame()?;
-                self.call(s, key, code, locals, d, next, slow)
+                self.calling(d, |e, d, slow| e.call(s, key, code, locals, d, next, slow))
             }
         }
     }
@@ -3084,8 +3157,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.resume(own, next, on)?;
         self.b.switch_to_block(on);
         self.b.seal_block(on);
-        self.reload();
-        self.next(next)
+        let scope = self.graph.blocks[self.send?.block].scope;
+        self.back(scope, next)
     }
 
     /// After code called in line answered `status`: if that is a non-local
@@ -3123,10 +3196,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
     fn resume(&mut self, own: ir::Value, next: usize, on: ir::Block) -> Option<()> {
         let helper = self.b.ins().iconst(I64, self.u.resume as usize as i64);
         let next_ip = self.b.ins().iconst(I64, next as i64);
-        let depth = *self.depth.get(next)?;
-        if depth == NO_ENTRY {
-            return None;
-        }
+        let scope = self.graph.blocks[self.send?.block].scope;
+        let depth = self.depth_at(scope, next)?;
         let depth = self.b.ins().iconst(I64, i64::from(depth));
         let epoch = self.b.ins().iconst(I64, self.u.epoch as i64);
         let call = self.b.ins().call_indirect(
@@ -3346,8 +3417,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.resume(own, next, on)?;
         self.b.switch_to_block(on);
         self.b.seal_block(on);
-        self.reload();
-        self.next(next)
+        let scope = self.graph.blocks[self.send?.block].scope;
+        self.back(scope, next)
     }
 
     /// Copies `bytes` bytes of words from `offset` past `from` to `to`.
@@ -3378,6 +3449,99 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.seal_block(head);
         self.b.switch_to_block(done);
         self.b.seal_block(done);
+    }
+
+    /// The send being generated calls: `call` generates the call, given
+    /// the operand depth and where to go with nothing done if it cannot
+    /// be made. The frame is written first ([`Emitter::frame`]). In an
+    /// inlined method, the method's frame is then pushed, and it is the
+    /// frame `call` calls from, with the method's own depth.
+    fn calling(
+        &mut self,
+        d: usize,
+        call: impl FnOnce(&mut Self, usize, ir::Block) -> Option<()>,
+    ) -> Option<()> {
+        let slow = self.frame()?;
+        let send = self.send?;
+        let index = self.graph.blocks[send.block].scope;
+        if index == 0 {
+            return call(self, d, slow);
+        }
+        let scope = &self.graph.scopes[index];
+        let state = self.graph.nodes[send.node].state.as_ref()?;
+        let receiver = self.operand(scope.bp)?;
+        let callee = self.record(index, receiver, state.ip)?;
+        self.max_depth = self.max_depth.max(d + 2);
+        let outer = self.b.use_var(self.frame);
+        let base = self.b.use_var(self.base);
+        let locals = self.b.ins().iadd_imm_s(base, 8 * scope.base as i64);
+        self.b.def_var(self.frame, callee);
+        self.b.def_var(self.base, locals);
+        let undo = self.b.create_block();
+        call(self, d.checked_sub(scope.base)?, undo)?;
+        // The call was not made: the frame is the one compiled again.
+        self.b.switch_to_block(undo);
+        self.b.seal_block(undo);
+        self.b.set_cold_block(undo);
+        self.b
+            .ins()
+            .store(Self::flags(), outer, self.regs, REGS_FRAME);
+        self.reload();
+        self.b.ins().jump(slow, &[]);
+        Some(())
+    }
+
+    /// The operand depth at instruction `next` of the method of `scope`.
+    fn depth_at(&self, scope: usize, next: usize) -> Option<u16> {
+        let depth = if scope == 0 {
+            *self.depth.get(next)?
+        } else {
+            *self.inner.get(scope)?.get(next)?
+        };
+        (depth != NO_ENTRY).then_some(depth)
+    }
+
+    /// After a send in the method of scope `index` called and the call
+    /// returned: the frame that called is on top, with the answer pushed. The code goes
+    /// on at `next` from what the stack holds. In an inlined method, the
+    /// method's frame is taken off first; if something has taken hold of
+    /// that frame meanwhile, or the method's code is gone, the frame
+    /// stays and the interpreter goes on in it.
+    fn back(&mut self, index: usize, next: usize) -> Option<()> {
+        if index == 0 {
+            self.reload();
+            return self.next(next);
+        }
+        let (f, fl) = (Self::flags(), self.u.frame);
+        let top = self.reg(REGS_FRAME);
+        let activation = self.b.ins().load(I64, f, top, fl.activation);
+        let there = self.target(index, TARGET_CODE)?;
+        let none = self.b.ins().icmp_imm_u(IntCC::Equal, activation, 0);
+        let zero = self.b.ins().iconst(I64, 0);
+        let plain = self.b.ins().select(none, there, zero);
+        let (pop, stay) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(plain, pop, &[], stay, &[]);
+        self.b.switch_to_block(stay);
+        self.b.seal_block(stay);
+        self.b.set_cold_block(stay);
+        let helper = self.b.ins().iconst(I64, self.u.step as usize as i64);
+        let ip = self.b.ins().iconst(I64, next as i64);
+        let depth = self.depth_at(index, next)?;
+        let depth = self.b.ins().iconst(I64, i64::from(depth));
+        let never = self.b.ins().iconst(I64, -1);
+        self.b
+            .ins()
+            .call_indirect(self.step_signature, helper, &[self.regs, ip, depth, never]);
+        self.b.ins().jump(self.leave, &[]);
+        self.b.switch_to_block(pop);
+        self.b.seal_block(pop);
+        let outer = self.b.ins().iadd_imm_s(top, -i64::from(fl.size));
+        self.b.ins().store(f, outer, self.regs, REGS_FRAME);
+        self.reload();
+        let after = self.graph.block_at(index, next)?;
+        let stub = (*self.stubs.get(after)?)?;
+        self.b.ins().jump(stub, &[]);
+        Some(())
     }
 
     fn next(&mut self, next: usize) -> Option<()> {
@@ -3716,6 +3880,7 @@ mod tests {
     #[test]
     fn a_getter_runs_without_the_frame() {
         let Some(mut jit) = Jit::new() else { return };
+        let _one = one();
         // local 0 foo, returned, where foo reads slot 0 of an object of
         // lineage 5.
         let code = [120, 64, op::RETURN_TOP];
@@ -3749,6 +3914,14 @@ mod tests {
         assert_eq!(stack[3], stack[2]);
     }
 
+    /// One at a time: the tests that note what the helpers were called
+    /// with share where it is noted.
+    fn one() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Where the helper for leaving an inlined method was last called:
     /// the instruction and the depth.
     static LEFT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -3765,11 +3938,7 @@ mod tests {
     /// first, and what [`LEFT`] then holds.
     #[allow(clippy::type_complexity)]
     fn inlined(callee: &[u8]) -> Option<(u64, [u64; 16], [u64; 24], u64, usize, u64)> {
-        // One at a time: the tests share `LEFT`.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _one = one();
         let mut jit = Jit::new()?;
         let code = [120, 64, op::RETURN_TOP];
         let call = site(Action::Call { code: 7, locals: 0 });
@@ -3784,7 +3953,7 @@ mod tests {
         let mut u = unit(&code, 1);
         u.sites = &call;
         u.inlines = &inlines;
-        u.trap = leaving;
+        (u.trap, u.step) = (leaving, leaving);
         let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
         assert_eq!(g.scopes.len(), 2, "the method is inlined");
         let c = jit.compile(&u).expect("compiles");
@@ -3825,6 +3994,73 @@ mod tests {
         assert_eq!(left, u64::MAX);
         // The frame popped is the caller's.
         assert_eq!(top as isize, -96);
+    }
+
+    #[test]
+    fn an_inlined_method_that_calls_pushes_its_frame_for_the_call() {
+        let _one = one();
+        let Some(mut jit) = Jit::new() else { return };
+        // bar (code 8) answers 2, and is compiled.
+        let bar = jit
+            .compile(&unit(&[163, op::RETURN_TOP], 0))
+            .expect("compiles");
+        // foo (code 7) answers self bar, and is inlined in `local 0 foo`.
+        let foo = [op::PUSH_SELF, 64, op::RETURN_TOP];
+        let calls_bar = site(Action::Call { code: 8, locals: 0 });
+        let inlines = [Inline {
+            code: 7,
+            args: 0,
+            bytes: &foo,
+            local_count: 0,
+            literal_count: 0,
+            sites: &calls_bar,
+        }];
+        let code = [120, 64, op::RETURN_TOP];
+        let calls_foo = site(Action::Call { code: 7, locals: 0 });
+        let mut u = unit(&code, 1);
+        u.sites = &calls_foo;
+        u.inlines = &inlines;
+        u.trap = leaving;
+        u.step = leaving;
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        assert_eq!(g.scopes.len(), 2, "the method is inlined");
+        let c = jit.compile(&u).expect("compiles");
+        let object = [5u64 << 40, 1, 777];
+        let mut stack = [0u64; 16];
+        let mut frames = [0u64; 36];
+        frames[5] = 2;
+        stack[2] = object.as_ptr() as u64 + 1;
+        let mut targets = [Target::NONE; 9];
+        (targets[7].code, targets[7].method) = (1, 9001);
+        (targets[8].code, targets[8].method) = (bar.entry as usize, 9002);
+        targets[8].need = 1;
+        let mut serial = 40u64;
+        let mut regs = regs(&mut stack, &mut frames);
+        regs.targets = targets.as_mut_ptr();
+        regs.frames_limit = usize::MAX as *mut u8;
+        regs.stack_limit = stack.as_mut_ptr().wrapping_add(16);
+        regs.room = 4;
+        regs.serial = &raw mut serial;
+        LEFT.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!((c.entry)(&mut regs, 0), RETURNED);
+        // The answer came back through foo; no helper was called.
+        assert_eq!(stack[0], 2 << 1);
+        assert_eq!(LEFT.load(core::sync::atomic::Ordering::Relaxed), u64::MAX);
+        // foo's frame was pushed for the call, with the serial number it
+        // took when the code went to it, then bar's above it.
+        assert_eq!(serial, 42);
+        assert_eq!((frames[12 + 6], frames[12 + 7]), (40, 9001));
+        assert_eq!((frames[24 + 6], frames[24 + 7]), (41, 9002));
+        // foo's frame: its receiver, where its answer goes, its locals.
+        assert_eq!(
+            (frames[12], frames[12 + 3], frames[12 + 5]),
+            (stack[2], 3, 4)
+        );
+        assert_eq!(stack[3], stack[2]);
+        // Both are gone again, and the caller's with them.
+        let top = regs.frame as isize - frames.as_ptr() as isize;
+        assert_eq!(top, -96);
+        assert_eq!(regs.room, 4);
     }
 
     #[test]
@@ -3935,6 +4171,7 @@ mod tests {
 
     #[test]
     fn small_integer_operations_agree_with_the_interpreter() {
+        let _one = one();
         let Some(mut jit) = Jit::new() else { return };
         let most = (1i64 << 62) - 1;
         let values = [

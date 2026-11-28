@@ -25,13 +25,20 @@
 //!   like any other and the frame is not touched; where it calls a method
 //!   or a closure, the frame is written just before the call.
 //!
-//! **Inlining.** Where a send's case is a small method that itself needs
-//! no frame, the method's blocks are in the graph ([`Scope`]), and the
-//! send goes to them instead of calling. The method's slots follow the
-//! caller's, where the interpreter would have them: the receiver in place
-//! or put below the arguments, the arguments, the method's locals and
-//! operands. Its frame is not pushed. Its returns are edges to the block
-//! after the send, with the answer where the receiver was.
+//! **Inlining.** Where a send's case is a small method with no loop, no
+//! closure, no allocation of its own and at most one send that calls, the method's blocks are in the
+//! graph ([`Scope`]), and the send goes to them instead of calling. The
+//! method's slots follow the caller's, where the interpreter would have
+//! them: the receiver in place or put below the arguments, the arguments,
+//! the method's locals and operands. Its frame is not pushed. Its returns
+//! are edges to the block after the send, with the answer where the
+//! receiver was.
+//!
+//! A send in an inlined method whose case calls a method or a closure
+//! pushes the inlined method's frame first, as the interpreter would have
+//! pushed it, and takes it off again when the call returns: the block
+//! after such a send is then entered from the stack, like a block of the
+//! method compiled, though only from there.
 //!
 //! Each point where compiled code can leave carries a [`State`]: the
 //! instruction, and the value of every slot there. It says what the
@@ -46,7 +53,7 @@
 //! everything already). A send with feedback starts a block, so it is an
 //! entry. The instructions between are not: a frame the interpreter
 //! stopped at one of them goes on interpreted. Nothing enters an inlined
-//! method's blocks from outside.
+//! method's blocks from outside the code.
 
 use std::ops::Range;
 
@@ -271,6 +278,11 @@ pub struct Graph {
 
 /// The longest method inlined, in bytes of code.
 pub const MAX_INLINE_BYTES: usize = 64;
+
+/// The most sends that call in a method inlined: each pushes the
+/// method's frame, so with two a call of the method itself costs less
+/// (measured: DeltaBlue is 7% slower with no limit, 4% faster with one).
+const MAX_INLINE_CALLS: usize = 1;
 
 /// The most methods inlined into one.
 const MAX_INLINES: usize = 16;
@@ -520,6 +532,18 @@ impl Graph {
                 }
             }
         }
+        // Each send that calls pushes the method's frame again: with
+        // more than a few, calling the method is cheaper.
+        let calling = self.nodes[nodes..]
+            .iter()
+            .filter(|n| match n.op {
+                Op::Send { site, .. } => u.sites[site].cases.iter().any(|c| c.action.on_frame()),
+                _ => false,
+            })
+            .count();
+        if calling > MAX_INLINE_CALLS {
+            built = None;
+        }
         if built.is_none() {
             self.blocks.truncate(blocks);
             self.nodes.truncate(nodes);
@@ -637,10 +661,6 @@ impl Graph {
                         let to = self.block_at(scope, next)?;
                         edges.push(Edge { to, slots });
                         break End::Jump(to);
-                    }
-                    // In an inlined method such a send would always leave.
-                    if inlined {
-                        return None;
                     }
                     break End::Framed(next);
                 }
