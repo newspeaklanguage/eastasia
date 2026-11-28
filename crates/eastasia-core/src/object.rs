@@ -1275,6 +1275,11 @@ pub(crate) struct CodeEntry {
     pub(crate) stale: bool,
     pub(crate) misses: u32,
     pub(crate) recompiles: u8,
+    /// For compiled code: how often a method inlined in it left to the
+    /// interpreter; and whether nothing is inlined in it any more, which
+    /// is so once that has happened too often.
+    pub(crate) traps: u32,
+    pub(crate) flat: bool,
     pub(crate) feedback: Option<alloc::boxed::Box<crate::feedback::Feedback>>,
     /// No method has this entry.
     free: bool,
@@ -1291,6 +1296,8 @@ impl CodeEntry {
             stale: false,
             misses: 0,
             recompiles: 0,
+            traps: 0,
+            flat: false,
             feedback: None,
             free: false,
         }

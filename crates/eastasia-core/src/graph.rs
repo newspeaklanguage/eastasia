@@ -25,23 +25,34 @@
 //!   like any other and the frame is not touched; where it calls a method
 //!   or a closure, the frame is written just before the call.
 //!
+//! **Inlining.** Where a send's case is a small method that itself needs
+//! no frame, the method's blocks are in the graph ([`Scope`]), and the
+//! send goes to them instead of calling. The method's slots follow the
+//! caller's, where the interpreter would have them: the receiver in place
+//! or put below the arguments, the arguments, the method's locals and
+//! operands. Its frame is not pushed. Its returns are edges to the block
+//! after the send, with the answer where the receiver was.
+//!
 //! Each point where compiled code can leave carries a [`State`]: the
 //! instruction, and the value of every slot there. It says what the
-//! interpreter's frame must hold at that point; what is already there
-//! ([`Block::clean`]) need not be written.
+//! interpreter's stack must hold at that point; what is already there
+//! ([`Block::clean`]) need not be written. In an inlined method the state
+//! is also what its frame would be: leaving there, the code first pushes
+//! that frame.
 //!
-//! Every block's first instruction is an entry of the compiled code (the
-//! frame's slots are read as the parameters), and so is every instruction
-//! that ends a block with [`End::Out`] (the frame holds everything
-//! already). A send with feedback starts a block, so it is an entry. The
-//! instructions between are not: a frame the interpreter stopped at one of
-//! them goes on interpreted.
+//! Every block of the method itself starts at an entry of the compiled
+//! code (the frame's slots are read as the parameters), and so does every
+//! instruction that ends a block with [`End::Out`] (the frame holds
+//! everything already). A send with feedback starts a block, so it is an
+//! entry. The instructions between are not: a frame the interpreter
+//! stopped at one of them goes on interpreted. Nothing enters an inlined
+//! method's blocks from outside.
 
 use std::ops::Range;
 
 use eurasia_core::bytecode::{instruction_length, op};
 
-use crate::jit::{Flow, NO_ENTRY, Unit, effect};
+use crate::jit::{Action, Flow, NO_ENTRY, Unit, depths, effect};
 
 /// A value in a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,12 +74,12 @@ pub enum Op {
     True,
     /// The frame's receiver.
     Receiver,
-    /// The frame's mixin.
-    Mixin,
+    /// The mixin of the method of the scope given.
+    Mixin(usize),
     /// A SmallInteger.
     Integer(i64),
-    /// A literal of the method.
-    Literal(usize),
+    /// A literal of the method of the scope given.
+    Literal(usize, usize),
     /// A parameter of the frame, counted from the last. A frame with fewer
     /// leaves to the interpreter ([`Node::state`]).
     Parameter(usize),
@@ -87,25 +98,27 @@ pub enum Op {
     /// slots of the frame before it ([`Node::state`]): the receiver, if
     /// the send has one on the stack, and the arguments. Where the
     /// feedback's case for the receiver needs no frame (an accessor, a
-    /// native done in line), the answer is computed from those values;
-    /// otherwise the send happens on the frame, and the code goes on at
-    /// the next instruction from what the frame holds. The node is its
-    /// block's first and last; the block ends with [`End::Framed`] if no
-    /// case can answer without the frame.
+    /// native done in line), the answer is computed from those values; a
+    /// case that is inlined goes to the method's blocks
+    /// ([`Block::inlined`]); otherwise the send happens on the frame, and
+    /// the code goes on at the next instruction from what the frame holds.
+    /// The node is its block's last, and the block ends with
+    /// [`End::Framed`] if no case can answer without the frame.
     Send {
-        /// The site, by its index among the method's.
+        /// The site, by its index among its method's.
         site: usize,
         /// How many slots the send takes.
         taken: usize,
     },
 }
 
-/// The interpreter's frame at an instruction: what each slot holds.
+/// The interpreter's stack at an instruction: what each slot holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
-    /// The instruction.
+    /// The instruction, in the method of the block's scope.
     pub ip: usize,
-    /// The locals, then the operands.
+    /// The slots: the method's locals, then its operands; in an inlined
+    /// method, the caller's first.
     pub slots: Vec<Value>,
 }
 
@@ -114,7 +127,7 @@ pub struct State {
 pub struct Node {
     /// What it computes.
     pub op: Op,
-    /// For an operation that may leave or call out: the frame before it.
+    /// For an operation that may leave or call out: the stack before it.
     pub state: Option<State>,
 }
 
@@ -133,14 +146,15 @@ pub enum Answer {
     Value(Value),
 }
 
-/// How a block ends.
+/// How a block ends. Blocks are named by their index.
 #[derive(Clone, Debug)]
 pub enum End {
-    /// On to the block at the instruction given, with [`Block::out`].
+    /// On to the block given, along the first of [`Block::edges`].
     Jump(usize),
     /// A branch on the top operand, which the state still holds: to
     /// `taken` if it is the boolean `on`, to `fall` if it is the other,
-    /// with [`Block::out`]. Anything else leaves to the interpreter.
+    /// along the first and second of [`Block::edges`]. Anything else
+    /// leaves to the interpreter.
     Branch {
         /// See [`End::Branch`].
         on: bool,
@@ -148,18 +162,18 @@ pub enum End {
         taken: usize,
         /// See [`End::Branch`].
         fall: usize,
-        /// The frame before the branch.
+        /// The stack before the branch.
         state: State,
     },
-    /// After a send ([`Op::Send`]) none of whose cases is done without
-    /// the frame: the code goes on at the instruction given from what the
-    /// frame holds, and no slot is passed on.
+    /// After a send ([`Op::Send`]) none of whose cases answers here: the
+    /// code goes on at the instruction given from what the frame holds.
     Framed(usize),
     /// A return from the frame.
     Return(Answer),
-    /// The instruction of `state` happens on the frame: a send, or
-    /// anything else that may call out. The code then goes on at `next`
-    /// from what the frame holds, if it goes on in this frame at all.
+    /// The instruction of `state` happens on the frame: anything that may
+    /// call out and is not a send with feedback. The code then goes on at
+    /// `next` from what the frame holds, if it goes on in this frame at
+    /// all.
     Out {
         /// The frame before the instruction.
         state: State,
@@ -168,61 +182,98 @@ pub enum End {
     },
 }
 
+/// A way from a block to another, and the slots the other is given.
+#[derive(Clone, Debug)]
+pub struct Edge {
+    /// The block it leads to.
+    pub to: usize,
+    /// The slots there.
+    pub slots: Vec<Value>,
+}
+
 /// A straight run of instructions.
 #[derive(Clone, Debug)]
 pub struct Block {
+    /// Whose instructions: 0 is the method compiled.
+    pub scope: usize,
     /// Its first instruction.
     pub ip: usize,
-    /// How many slots the frame has there.
+    /// How many slots there are there.
     pub depth: usize,
     /// Its nodes, in order.
     pub nodes: Range<usize>,
     /// How it ends.
     pub end: End,
-    /// The slots where it ends, for [`End::Jump`] and [`End::Branch`].
-    pub out: Vec<Value>,
+    /// The ways on from it: those of its end, then one to each method
+    /// inlined at its send.
+    pub edges: Vec<Edge>,
+    /// For a block that ends with a send: the cases of the site that are
+    /// inlined, each with the edge to the method's first block and the
+    /// method's scope.
+    pub inlined: Vec<(usize, usize, usize)>,
     /// The slots it takes as parameters: those whose value on entry it
     /// uses, writes to the frame or passes on.
     pub live: Vec<bool>,
-    /// The slots the frame is known to hold on entry, whichever way the
+    /// The slots the stack is known to hold on entry, whichever way the
     /// block is entered.
     pub clean: Vec<bool>,
 }
 
 impl Block {
-    /// Whether slot `k`, holding `v`, must be written to the frame before
+    /// Whether slot `k`, holding `v`, must be written to the stack before
     /// the code leaves this block.
     pub fn dirty(&self, k: usize, v: Value) -> bool {
         v != Value::Param(k as u16) || !self.clean[k]
     }
+}
 
-    /// The blocks this one passes its slots on to.
-    fn successors(&self) -> [Option<usize>; 2] {
-        match self.end {
-            End::Jump(t) => [Some(t), None],
-            End::Branch { taken, fall, .. } => [Some(taken), Some(fall)],
-            End::Framed(_) | End::Return(_) | End::Out { .. } => [None, None],
-        }
-    }
+/// A method whose blocks are in the graph: the method compiled (scope 0),
+/// or one inlined at a send.
+#[derive(Clone, Debug)]
+pub struct Scope {
+    /// Which of the unit's methods to inline it is; `None` for the method
+    /// compiled.
+    pub inline: Option<usize>,
+    /// The slot that is the method's first local.
+    pub base: usize,
+    /// The slot that holds its receiver, where its answer goes.
+    pub bp: usize,
+    /// How many arguments it has.
+    pub args: usize,
+    /// The instruction of the caller after the send.
+    pub next: usize,
+    /// For each of its instructions, the block that starts there.
+    pub at: Vec<Option<u32>>,
 }
 
 /// A method's graph.
 #[derive(Clone, Debug)]
 pub struct Graph {
-    /// The blocks, by first instruction.
+    /// The blocks: those of the method compiled, by first instruction,
+    /// then those of the methods inlined.
     pub blocks: Vec<Block>,
     /// The nodes.
     pub nodes: Vec<Node>,
-    /// For each instruction, the block that starts there.
-    pub at: Vec<Option<u32>>,
-    /// For each instruction, whether it ends its block with [`End::Out`].
+    /// The methods.
+    pub scopes: Vec<Scope>,
+    /// For each instruction of the method compiled, whether it ends its
+    /// block with [`End::Out`].
     pub out: Vec<bool>,
-    /// For each instruction, whether running code comes to it from the
-    /// frame: the method's first, a closure's first, and the one after an
-    /// instruction that may happen on the frame. Elsewhere the frame's
-    /// slots are read only when the code is entered from outside.
+    /// For each instruction of the method compiled, whether running code
+    /// comes to it from the frame: the method's first, a closure's first,
+    /// and the one after an instruction that may happen on the frame.
+    /// Elsewhere the frame's slots are read only when the code is entered
+    /// from outside.
     pub warm: Vec<bool>,
+    /// The most slots there are anywhere.
+    pub deepest: usize,
 }
+
+/// The longest method inlined, in bytes of code.
+pub const MAX_INLINE_BYTES: usize = 64;
+
+/// The most methods inlined into one.
+const MAX_INLINES: usize = 16;
 
 /// What kind of instruction the graph makes of one.
 enum Kind {
@@ -286,63 +337,113 @@ fn kind(u: &Unit, ip: usize) -> Kind {
     }
 }
 
+/// The instructions of `u` that start a block, and those running code
+/// comes to from the frame ([`Graph::warm`]).
+fn leaders(u: &Unit, depth: &[u16]) -> Option<(Vec<bool>, Vec<bool>)> {
+    let n = u.bytes.len();
+    let mut leader = vec![false; n];
+    let mut warm = vec![false; n];
+    let mut mark =
+        |ip: usize| -> Option<()> { (*depth.get(ip)? != NO_ENTRY).then(|| leader[ip] = true) };
+    mark(0)?;
+    for ip in 0..n {
+        if depth[ip] == NO_ENTRY {
+            continue;
+        }
+        let next = ip + instruction_length(u.bytes[ip]);
+        match effect(u, ip)?.2 {
+            Flow::Jump(target) => mark(target)?,
+            Flow::Branch(target) => {
+                mark(target)?;
+                mark(next)?;
+            }
+            Flow::Closure { after, .. } => {
+                mark(next)?;
+                mark(after)?;
+                (warm[next], warm[after]) = (true, true);
+            }
+            Flow::Next => match kind(u, ip) {
+                Kind::Value => {}
+                // A send is an entry: the frame may be found there.
+                Kind::Send(_) => {
+                    mark(ip)?;
+                    mark(next)?;
+                    warm[next] = true;
+                }
+                Kind::Small | Kind::End => {
+                    mark(next)?;
+                    warm[next] = true;
+                }
+            },
+            Flow::Leave => {}
+        }
+    }
+    warm[0] = true;
+    Some((leader, warm))
+}
+
+/// A send of the method compiled at which a method may be inlined.
+struct Candidate {
+    /// The send's block.
+    block: usize,
+    /// The case of its site.
+    case: usize,
+    /// Which of the unit's methods to inline.
+    inline: usize,
+    /// The stack before the send.
+    state: State,
+    /// Whether the receiver is on the stack.
+    ordinary: bool,
+    /// The receiver, if it is not, and nil.
+    receiver: Value,
+    /// See `receiver`.
+    nil: Value,
+    /// The instruction after the send.
+    next: usize,
+}
+
 impl Graph {
     /// The graph of `u`, whose reachable instructions have the operand
     /// depths given ([`crate::jit`]'s `depths`); `None` if the bytecode is
     /// not what the compiler takes.
     pub(crate) fn build(u: &Unit, depth: &[u16]) -> Option<Graph> {
         let n = u.bytes.len();
-        let mut leader = vec![false; n];
-        let mut warm = vec![false; n];
-        let mut mark =
-            |ip: usize| -> Option<()> { (*depth.get(ip)? != NO_ENTRY).then(|| leader[ip] = true) };
-        mark(0)?;
+        let (leader, warm) = leaders(u, depth)?;
+        let mut at = vec![None; n];
+        let mut count = 0;
         for ip in 0..n {
-            if depth[ip] == NO_ENTRY {
-                continue;
-            }
-            let next = ip + instruction_length(u.bytes[ip]);
-            match effect(u, ip)?.2 {
-                Flow::Jump(target) => mark(target)?,
-                Flow::Branch(target) => {
-                    mark(target)?;
-                    mark(next)?;
-                }
-                Flow::Closure { after, .. } => {
-                    mark(next)?;
-                    mark(after)?;
-                    (warm[next], warm[after]) = (true, true);
-                }
-                Flow::Next => match kind(u, ip) {
-                    Kind::Value => {}
-                    // A send is an entry: the frame may be found there.
-                    Kind::Send(_) => {
-                        mark(ip)?;
-                        mark(next)?;
-                        warm[next] = true;
-                    }
-                    Kind::Small | Kind::End => {
-                        mark(next)?;
-                        warm[next] = true;
-                    }
-                },
-                Flow::Leave => {}
+            if leader[ip] {
+                at[ip] = Some(count);
+                count += 1;
             }
         }
-        warm[0] = true;
         let mut g = Graph {
             blocks: Vec::new(),
             nodes: Vec::new(),
-            at: vec![None; n],
+            scopes: vec![Scope {
+                inline: None,
+                base: 0,
+                bp: 0,
+                args: 0,
+                next: 0,
+                at,
+            }],
             out: vec![false; n],
             warm,
+            deepest: 0,
         };
+        let mut candidates = Vec::new();
         for start in 0..n {
             if leader[start] {
-                g.at[start] = Some(g.blocks.len() as u32);
-                let block = g.block(u, depth, &leader, start)?;
+                let block = g.block(u, depth, &leader, 0, start, &mut candidates)?;
                 g.blocks.push(block);
             }
+        }
+        for c in candidates {
+            if g.scopes.len() > MAX_INLINES {
+                break;
+            }
+            g.inline(u, c);
         }
         g.clean();
         g.live();
@@ -351,7 +452,12 @@ impl Graph {
 
     /// Whether compiled code can be entered at the instruction.
     pub fn entry(&self, ip: usize) -> bool {
-        self.at[ip].is_some() || self.out[ip]
+        self.scopes[0].at[ip].is_some() || self.out[ip]
+    }
+
+    /// The block that starts at instruction `ip` of the method of `scope`.
+    pub fn block_at(&self, scope: usize, ip: usize) -> Option<usize> {
+        Some((*self.scopes.get(scope)?.at.get(ip)?)? as usize)
     }
 
     fn node(&mut self, op: Op, state: Option<State>) -> Value {
@@ -359,20 +465,107 @@ impl Graph {
         Value::Node(self.nodes.len() as u32 - 1)
     }
 
-    fn block(&mut self, u: &Unit, depth: &[u16], leader: &[bool], start: usize) -> Option<Block> {
+    /// Puts the method of candidate `c` in the graph, if it is one that
+    /// needs no frame: its blocks, and the edge to them from the send.
+    fn inline(&mut self, unit: &Unit, c: Candidate) -> Option<()> {
+        let u = unit.callee(c.inline)?;
+        if u.bytes.len() > MAX_INLINE_BYTES {
+            return None;
+        }
+        let depth = depths(&u)?;
+        let (leader, _) = leaders(&u, &depth)?;
+        let args = unit.inlines[c.inline].args;
+        let d = c.state.slots.len();
+        let present = usize::from(c.ordinary);
+        let bp = d.checked_sub(args + present)?;
+        let base = d + 1 - present;
+        // The slots as the method finds them: the caller's below the
+        // send's operands, the receiver, the arguments, its locals.
+        let mut slots = c.state.slots[..bp].to_vec();
+        slots.push(if c.ordinary {
+            c.state.slots[bp]
+        } else {
+            c.receiver
+        });
+        slots.extend_from_slice(&c.state.slots[d - args..]);
+        slots.resize(base + u.local_count, c.nil);
+        let first = self.blocks.len();
+        let (blocks, nodes) = (self.blocks.len(), self.nodes.len());
+        let mut at = vec![None; u.bytes.len()];
+        let mut count = first as u32;
+        for ip in 0..u.bytes.len() {
+            if leader[ip] {
+                at[ip] = Some(count);
+                count += 1;
+            }
+        }
+        let scope = self.scopes.len();
+        self.scopes.push(Scope {
+            inline: Some(c.inline),
+            base,
+            bp,
+            args,
+            next: c.next,
+            at,
+        });
+        let mut built = Some(());
+        for start in 0..u.bytes.len() {
+            if leader[start] {
+                match self.block(&u, &depth, &leader, scope, start, &mut Vec::new()) {
+                    Some(block) => self.blocks.push(block),
+                    None => {
+                        built = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if built.is_none() {
+            self.blocks.truncate(blocks);
+            self.nodes.truncate(nodes);
+            self.scopes.pop();
+            return None;
+        }
+        let from = &mut self.blocks[c.block];
+        from.inlined.push((c.case, from.edges.len(), scope));
+        from.edges.push(Edge { to: first, slots });
+        Some(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn block(
+        &mut self,
+        u: &Unit,
+        depth: &[u16],
+        leader: &[bool],
+        scope: usize,
+        start: usize,
+        candidates: &mut Vec<Candidate>,
+    ) -> Option<Block> {
         let bytes = u.bytes;
-        let entry = depth[start] as usize;
+        let (base, bp, args, after) = {
+            let s = &self.scopes[scope];
+            (s.base, s.bp, s.args, s.next)
+        };
+        let inlined = scope != 0;
+        let entry = base + depth[start] as usize;
+        if entry >= NO_ENTRY as usize {
+            return None;
+        }
         let mut slots: Vec<Value> = (0..entry).map(|k| Value::Param(k as u16)).collect();
         let first = self.nodes.len();
         let mut ip = start;
+        let mut edges = Vec::new();
         let end = loop {
             let opcode = bytes[ip];
             let len = instruction_length(opcode);
             let next = ip + len;
-            let d = slots.len();
+            // The method's own slots: `d` of them.
+            let d = slots.len() - base;
             if d != depth[ip] as usize {
                 return None;
             }
+            self.deepest = self.deepest.max(slots.len() + 1);
             let b1 = if len > 1 { bytes[ip + 1] as usize } else { 0 };
             let b2 = if len > 2 { bytes[ip + 2] as usize } else { 0 };
             let wide = b1 | (b2 << 8);
@@ -383,54 +576,149 @@ impl Graph {
             };
             match kind(u, ip) {
                 Kind::Small => {
-                    let (x, y) = (slots[d.checked_sub(2)?], slots[d - 1]);
+                    let all = slots.len();
+                    let (x, y) = (slots[all.checked_sub(2)?], slots[all - 1]);
+                    if d < 2 {
+                        return None;
+                    }
                     let k = opcode - 176;
                     let v = self.node(Op::Small { k, x, y }, Some(state(&slots)));
-                    slots.truncate(d - 2);
+                    slots.truncate(all - 2);
                     slots.push(v);
-                    break End::Jump(next);
+                    let to = self.block_at(scope, next)?;
+                    edges.push(Edge { to, slots });
+                    break End::Jump(to);
                 }
                 Kind::Send(site) => {
                     let (taken, _, _) = effect(u, ip)?;
-                    let op = Op::Send { site, taken };
-                    let v = self.node(op, Some(state(&slots)));
-                    slots.truncate(d.checked_sub(taken)?);
-                    slots.push(v);
                     let s = &u.sites[site];
+                    let before = state(&slots);
+                    // What a method inlined here would need besides the
+                    // operands: the receiver, if it is the frame's, and
+                    // nil for its locals.
+                    let mut wanted = Vec::new();
+                    if !inlined {
+                        for (case, c) in s.cases.iter().enumerate() {
+                            if let Action::Call { code, locals } = c.action
+                                && c.path.is_none()
+                                && let Some(inline) = u.inlines.iter().position(|i| i.code == code)
+                                && u.inlines[inline].args == s.args
+                                && u.inlines[inline].local_count == locals
+                            {
+                                wanted.push((case, inline));
+                            }
+                        }
+                    }
+                    if !wanted.is_empty() {
+                        let receiver = self.node(Op::Receiver, None);
+                        let nil = self.node(Op::Nil, None);
+                        for (case, inline) in wanted {
+                            candidates.push(Candidate {
+                                block: self.block_at(scope, start)?,
+                                case,
+                                inline,
+                                state: before.clone(),
+                                ordinary: s.ordinary,
+                                receiver,
+                                nil,
+                                next,
+                            });
+                        }
+                    }
+                    let v = self.node(Op::Send { site, taken }, Some(before));
+                    if d < taken {
+                        return None;
+                    }
+                    slots.truncate(slots.len() - taken);
+                    slots.push(v);
                     let direct = s.cases.iter().any(|c| !c.action.on_frame())
                         || (s.mega != 0 && s.args <= 1);
-                    break if direct {
-                        End::Jump(next)
-                    } else {
-                        End::Framed(next)
-                    };
+                    if direct {
+                        let to = self.block_at(scope, next)?;
+                        edges.push(Edge { to, slots });
+                        break End::Jump(to);
+                    }
+                    // In an inlined method such a send would always leave.
+                    if inlined {
+                        return None;
+                    }
+                    break End::Framed(next);
                 }
                 Kind::End => match opcode {
                     0..=31 | op::BRANCH_BACK | op::BRANCH => {
                         let Flow::Jump(target) = flow else {
                             return None;
                         };
-                        break End::Jump(target);
+                        // No loops in an inlined method.
+                        if inlined && target <= ip {
+                            return None;
+                        }
+                        let to = self.block_at(scope, target)?;
+                        edges.push(Edge { to, slots });
+                        break End::Jump(to);
                     }
                     32..=63 | op::BRANCH_IF_TRUE | op::BRANCH_IF_FALSE => {
                         let Flow::Branch(taken) = flow else {
                             return None;
                         };
+                        if inlined && taken <= ip {
+                            return None;
+                        }
                         let state = state(&slots);
+                        if d < 1 {
+                            return None;
+                        }
                         slots.pop()?;
+                        let (taken, fall) =
+                            (self.block_at(scope, taken)?, self.block_at(scope, next)?);
+                        edges.push(Edge {
+                            to: taken,
+                            slots: slots.clone(),
+                        });
+                        edges.push(Edge { to: fall, slots });
                         break End::Branch {
                             on: matches!(opcode, 32..=47 | op::BRANCH_IF_TRUE),
                             taken,
-                            fall: next,
+                            fall,
                             state,
                         };
                     }
-                    op::RETURN_NIL => break End::Return(Answer::Nil),
-                    op::RETURN_FALSE => break End::Return(Answer::False),
-                    op::RETURN_TRUE => break End::Return(Answer::True),
-                    op::RETURN_SELF => break End::Return(Answer::Receiver),
-                    op::RETURN_TOP => break End::Return(Answer::Value(*slots.last()?)),
+                    op::RETURN_NIL
+                    | op::RETURN_FALSE
+                    | op::RETURN_TRUE
+                    | op::RETURN_SELF
+                    | op::RETURN_TOP => {
+                        if opcode == op::RETURN_TOP && d < 1 {
+                            return None;
+                        }
+                        if !inlined {
+                            break End::Return(match opcode {
+                                op::RETURN_NIL => Answer::Nil,
+                                op::RETURN_FALSE => Answer::False,
+                                op::RETURN_TRUE => Answer::True,
+                                op::RETURN_SELF => Answer::Receiver,
+                                _ => Answer::Value(*slots.last()?),
+                            });
+                        }
+                        // An inlined method's return: on in the caller,
+                        // the answer where the receiver was.
+                        let answer = match opcode {
+                            op::RETURN_NIL => self.node(Op::Nil, None),
+                            op::RETURN_FALSE => self.node(Op::False, None),
+                            op::RETURN_TRUE => self.node(Op::True, None),
+                            op::RETURN_SELF => slots[bp],
+                            _ => *slots.last()?,
+                        };
+                        slots.truncate(bp);
+                        slots.push(answer);
+                        let to = self.block_at(0, after)?;
+                        edges.push(Edge { to, slots });
+                        break End::Jump(to);
+                    }
                     _ => {
+                        if inlined {
+                            return None;
+                        }
                         let next = match flow {
                             Flow::Next => Some(next),
                             Flow::Closure { after, .. } => Some(after),
@@ -451,20 +739,28 @@ impl Graph {
                         } else {
                             (opcode & 7) as usize
                         };
-                        let v = self.node(Op::Parameter(p), Some(state(&slots)));
+                        let v = if inlined {
+                            // The caller's operands are the parameters.
+                            if p > args {
+                                return None;
+                            }
+                            slots[base - p]
+                        } else {
+                            self.node(Op::Parameter(p), Some(state(&slots)))
+                        };
                         slots.push(v);
                     }
                     120..=127 | op::PUSH_LOCAL => {
                         let i = local(opcode, op::PUSH_LOCAL, b1, d)?;
-                        slots.push(slots[i]);
+                        slots.push(slots[base + i]);
                     }
                     128..=135 | op::POP_INTO_LOCAL => {
                         let i = local(opcode, op::POP_INTO_LOCAL, b1, d.checked_sub(1)?)?;
-                        slots[i] = slots.pop()?;
+                        slots[base + i] = slots.pop()?;
                     }
                     136..=143 | op::STORE_INTO_LOCAL => {
                         let i = local(opcode, op::STORE_INTO_LOCAL, b1, d)?;
-                        slots[i] = *slots.last()?;
+                        slots[base + i] = *slots.last()?;
                     }
                     144..=151 | op::PUSH_LITERAL => {
                         let i = if opcode == op::PUSH_LITERAL {
@@ -475,9 +771,10 @@ impl Graph {
                         if i >= u.literal_count {
                             return None;
                         }
-                        let v = self.node(Op::Literal(i), None);
+                        let v = self.node(Op::Literal(scope, i), None);
                         slots.push(v);
                     }
+                    op::PUSH_SELF if inlined => slots.push(slots[bp]),
                     op::PUSH_NIL
                     | op::PUSH_FALSE
                     | op::PUSH_TRUE
@@ -489,16 +786,24 @@ impl Graph {
                                 op::PUSH_FALSE => Op::False,
                                 op::PUSH_TRUE => Op::True,
                                 op::PUSH_SELF => Op::Receiver,
-                                _ => Op::Mixin,
+                                _ => Op::Mixin(scope),
                             },
                             None,
                         );
                         slots.push(v);
                     }
                     op::POP => {
+                        if d < 1 {
+                            return None;
+                        }
                         slots.pop()?;
                     }
-                    op::DUP => slots.push(*slots.last()?),
+                    op::DUP => {
+                        if d < 1 {
+                            return None;
+                        }
+                        slots.push(*slots.last()?);
+                    }
                     160..=163 | op::PUSH_INTEGER => {
                         let n = if opcode == op::PUSH_INTEGER {
                             i64::from(i16::from_le_bytes([b1 as u8, b2 as u8]))
@@ -513,38 +818,38 @@ impl Graph {
             }
             ip = next;
             if *leader.get(ip)? {
-                break End::Jump(ip);
+                let to = self.block_at(scope, ip)?;
+                edges.push(Edge { to, slots });
+                break End::Jump(to);
             }
         };
         Some(Block {
+            scope,
             ip: start,
             depth: entry,
             nodes: first..self.nodes.len(),
             end,
-            out: slots,
+            edges,
+            inlined: Vec::new(),
             live: vec![false; entry],
             clean: vec![true; entry],
         })
     }
 
-    fn index(&self, ip: usize) -> usize {
-        self.at[ip].expect("a block") as usize
-    }
-
-    /// Finds, for each block, the slots the frame holds on entry: those
+    /// Finds, for each block, the slots the stack holds on entry: those
     /// every edge into it leaves as the block before found them. (Entered
     /// from outside, or after an instruction that happened on the frame,
-    /// the frame holds them all.)
+    /// the stack holds them all.)
     fn clean(&mut self) {
         loop {
             let mut changed = false;
             for p in 0..self.blocks.len() {
-                for target in self.blocks[p].successors().into_iter().flatten() {
-                    let t = self.index(target);
+                for e in 0..self.blocks[p].edges.len() {
+                    let t = self.blocks[p].edges[e].to;
                     for k in 0..self.blocks[t].depth {
                         let from = &self.blocks[p];
-                        let kept =
-                            from.out.get(k) == Some(&Value::Param(k as u16)) && from.clean[k];
+                        let kept = from.edges[e].slots.get(k) == Some(&Value::Param(k as u16))
+                            && from.clean[k];
                         if !kept && self.blocks[t].clean[k] {
                             self.blocks[t].clean[k] = false;
                             changed = true;
@@ -568,9 +873,11 @@ impl Graph {
                     live[k as usize] = true;
                 }
             };
+            // Leaving an inlined method takes its receiver, for the frame.
+            let receiver = (block.scope != 0).then(|| self.scopes[block.scope].bp);
             let written = |state: &State, used: &mut dyn FnMut(Value)| {
                 for (k, &v) in state.slots.iter().enumerate() {
-                    if block.dirty(k, v) {
+                    if block.dirty(k, v) || receiver == Some(k) {
                         used(v);
                     }
                 }
@@ -609,11 +916,11 @@ impl Graph {
         loop {
             let mut changed = false;
             for p in (0..self.blocks.len()).rev() {
-                for target in self.blocks[p].successors().into_iter().flatten() {
-                    let t = self.index(target);
+                for e in 0..self.blocks[p].edges.len() {
+                    let t = self.blocks[p].edges[e].to;
                     for k in 0..self.blocks[t].depth {
                         if self.blocks[t].live[k]
-                            && let Some(&Value::Param(j)) = self.blocks[p].out.get(k)
+                            && let Some(&Value::Param(j)) = self.blocks[p].edges[e].slots.get(k)
                             && !self.blocks[p].live[j as usize]
                         {
                             self.blocks[p].live[j as usize] = true;

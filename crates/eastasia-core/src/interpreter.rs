@@ -64,6 +64,14 @@ extern "C" fn jit_step(regs: *mut crate::jit::Regs, ip: u64, depth: u64, expecte
     vm.jit_step(ip as usize, depth as usize, expected)
 }
 
+/// What a method inlined in the code `index` calls to leave, its frame
+/// pushed ([`crate::jit::Unit`]'s `trap`).
+extern "C" fn jit_trap(regs: *mut crate::jit::Regs, ip: u64, depth: u64, index: u64) -> u64 {
+    // SAFETY: as in `jit_step`.
+    let vm = unsafe { &mut *(*regs).vm.cast::<Vm>() };
+    vm.jit_trap(ip as usize, depth as usize, index as usize)
+}
+
 /// [`crate::jit::Learn`].
 extern "C" fn jit_learn(regs: *mut crate::jit::Regs, class: u64) -> u64 {
     // SAFETY: as in `jit_step`.
@@ -563,6 +571,9 @@ pub struct Vm {
     jit_steps: u64,
     jit_resumes: u64,
     jit_recompiles: u64,
+    /// How often a method inlined in compiled code left to the
+    /// interpreter.
+    jit_traps: u64,
     /// While compiled code may allocate by itself: the space, and how
     /// many objects it was allowed ([`Vm::jit_publish`]).
     jit_window: Option<(Space, u64)>,
@@ -709,6 +720,7 @@ impl Vm {
             jit_steps: 0,
             jit_resumes: 0,
             jit_recompiles: 0,
+            jit_traps: 0,
             jit_window: None,
             jit_news: alloc::vec![crate::jit::New::NONE; crate::jit::NEWS].into_boxed_slice(),
             jit_megas: alloc::vec![crate::jit::Mega::NONE; crate::jit::MEGAS].into_boxed_slice(),
@@ -1940,6 +1952,12 @@ impl Vm {
         })
     }
 
+    /// Inlining, for a report: methods inlined (each time one is), and
+    /// how often one left to the interpreter.
+    pub fn jit_inlining(&self) -> Option<(usize, u64)> {
+        self.jit.as_ref().map(|j| (j.inlined, self.jit_traps))
+    }
+
     /// Discards every compiled method (the program changed). Their code
     /// stays mapped: frames may be in it, and they leave at their next
     /// call out, by the epoch.
@@ -1963,6 +1981,7 @@ impl Vm {
         for entry in &mut self.heap.codes {
             entry.jit = 0;
             (entry.stale, entry.misses, entry.recompiles) = (false, 0, 0);
+            (entry.traps, entry.flat) = (0, false);
         }
     }
 
@@ -2036,39 +2055,21 @@ impl Vm {
         self.jit_reload_target(index);
     }
 
-    /// Compiles `method`, whose code has index `index`: the code, and the
-    /// lineages it relies on (what each answers to the sends compiled in
-    /// line, and SmallInteger's for arithmetic), sorted.
-    fn compile(&mut self, method: Value, index: usize) -> Option<(crate::jit::Compiled, Vec<u32>)> {
-        let (bytes, header, literals) = {
-            let m = self.heap.method(method)?;
-            (m.bytecode().clone(), m.header(), m.literals())
-        };
-        if header.kind != MethodKind::Ordinary {
-            return None;
-        }
-        // Where a literal array's elements are from its reference.
-        let (literal_count, literal_base) = match self.heap.array_elements(literals) {
-            Some(e) => (
-                e.len(),
-                (e.as_ptr() as u64).wrapping_sub(literals.to_bits()) as i64,
-            ),
-            None => (0, 0),
-        };
-        let mut common_arity = [None; 32];
-        let table = self.roles.get(Role::CommonSelectors);
-        if let Some(e) = self.heap.array_elements(table) {
-            for (k, arity) in common_arity.iter_mut().enumerate() {
-                *arity = e
-                    .get(2 * k + 1)
-                    .and_then(|v| v.as_small_integer())
-                    .and_then(|n| usize::try_from(n).ok());
-            }
-        }
-        let mut small_fast = [false; 14];
-        for (k, fast) in small_fast.iter_mut().enumerate() {
-            *fast = self.small_integer_native_is(k);
-        }
+    /// The send sites of the code `index` (of `len` bytes), from what the
+    /// interpreter learned at them; the lineages they rely on, with
+    /// SmallInteger's and Float's; and the ordinary methods their cases
+    /// call for the receiver itself, each with the index of its code and
+    /// the send's arguments. With `numbered`, megamorphic sites get their
+    /// numbers; without, `None` if a site is megamorphic or the code has
+    /// no current feedback.
+    #[allow(clippy::type_complexity)]
+    fn jit_sites(
+        &mut self,
+        index: usize,
+        len: usize,
+        numbered: bool,
+    ) -> Option<(Vec<crate::jit::Site>, Vec<u32>, Vec<(usize, Value, usize)>)> {
+        let mut calls = Vec::new();
         // The send sites, from what the interpreter learned at them: for
         // each lineage a site saw, what the send did, where compiled code
         // can do the same in line.
@@ -2103,7 +2104,15 @@ impl Vm {
         // A megamorphic site gets a number, under which the table has
         // what it runs for the lineages it has no case for: a new one each
         // time, so that nothing noted for code compiled before is found.
-        if let Some(feedback) = self.heap.codes[index].feedback.as_deref_mut()
+        if !numbered {
+            // A method to inline: one whose sites are not megamorphic.
+            let feedback = self.heap.codes[index].feedback.as_deref()?;
+            if feedback.epoch != self.feedback_epoch
+                || feedback.sites.iter().any(|site| site.megamorphic)
+            {
+                return None;
+            }
+        } else if let Some(feedback) = self.heap.codes[index].feedback.as_deref_mut()
             && feedback.epoch == self.feedback_epoch
         {
             for site in &mut feedback.sites {
@@ -2121,7 +2130,7 @@ impl Vm {
             && feedback.epoch == self.feedback_epoch
         {
             use crate::jit::{Action, Case, SMALL};
-            for ip in 0..bytes.len() {
+            for ip in 0..len {
                 let Some(site) = feedback.site_at(ip).map(|k| &feedback.sites[k]) else {
                     continue;
                 };
@@ -2155,12 +2164,16 @@ impl Vm {
                         (MethodKind::Getter, 0, false) => case.slot.map(Action::Get),
                         (MethodKind::Setter, 1, false) => case.slot.map(Action::Set),
                         (MethodKind::ReturnSelf, _, _) => Some(Action::Itself),
-                        (MethodKind::Ordinary, _, _) => {
-                            self.heap.method(case.method).map(|m| Action::Call {
-                                code: m.code_index() as usize,
+                        (MethodKind::Ordinary, _, _) => self.heap.method(case.method).map(|m| {
+                            let code = m.code_index() as usize;
+                            if path.is_none() {
+                                calls.push((code, case.method, args));
+                            }
+                            Action::Call {
+                                code,
                                 locals: case.header.local_count as usize,
-                            })
-                        }
+                            }
+                        }),
                         (MethodKind::Native, 1, _) if native == Some(Native::ObjectIdentical) => {
                             Some(Action::Identical)
                         }
@@ -2239,8 +2252,112 @@ impl Vm {
                 }
             }
         }
+        Some((sites, deps, calls))
+    }
+
+    /// Compiles `method`, whose code has index `index`: the code, and the
+    /// lineages it relies on (what each answers to the sends compiled in
+    /// line, and SmallInteger's for arithmetic), sorted.
+    fn compile(&mut self, method: Value, index: usize) -> Option<(crate::jit::Compiled, Vec<u32>)> {
+        let (bytes, header, literals) = {
+            let m = self.heap.method(method)?;
+            (m.bytecode().clone(), m.header(), m.literals())
+        };
+        if header.kind != MethodKind::Ordinary {
+            return None;
+        }
+        // Where a literal array's elements are from its reference.
+        let (literal_count, literal_base) = match self.heap.array_elements(literals) {
+            Some(e) => (
+                e.len(),
+                (e.as_ptr() as u64).wrapping_sub(literals.to_bits()) as i64,
+            ),
+            None => (0, 0),
+        };
+        let mut common_arity = [None; 32];
+        let table = self.roles.get(Role::CommonSelectors);
+        if let Some(e) = self.heap.array_elements(table) {
+            for (k, arity) in common_arity.iter_mut().enumerate() {
+                *arity = e
+                    .get(2 * k + 1)
+                    .and_then(|v| v.as_small_integer())
+                    .and_then(|n| usize::try_from(n).ok());
+            }
+        }
+        let mut small_fast = [false; 14];
+        for (k, fast) in small_fast.iter_mut().enumerate() {
+            *fast = self.small_integer_native_is(k);
+        }
+        let (sites, mut deps, calls) = self.jit_sites(index, bytes.len(), true)?;
+        // The methods to inline: short ordinary ones those sites call,
+        // unless methods inlined in this one have left too often.
+        const MAX_INLINES: usize = 8;
+        struct Callee {
+            code: usize,
+            args: usize,
+            bytes: Rc<[u8]>,
+            locals: usize,
+            literals: usize,
+            sites: Vec<crate::jit::Site>,
+        }
+        let mut callees: Vec<Callee> = Vec::new();
+        if !self.heap.codes[index].flat {
+            for (code, callee, args) in calls {
+                if code == index
+                    || callees.len() >= MAX_INLINES
+                    || callees.iter().any(|c| c.code == code)
+                {
+                    continue;
+                }
+                let Some((callee_bytes, callee_header, callee_literals)) = self
+                    .heap
+                    .method(callee)
+                    .map(|m| (m.bytecode().clone(), m.header(), m.literals()))
+                else {
+                    continue;
+                };
+                if callee_header.kind != MethodKind::Ordinary
+                    || callee_header.arg_count as usize != args
+                    || callee_bytes.len() > crate::graph::MAX_INLINE_BYTES
+                {
+                    continue;
+                }
+                let count = self
+                    .heap
+                    .array_elements(callee_literals)
+                    .map_or(0, <[Value]>::len);
+                let Some((callee_sites, callee_deps, _)) =
+                    self.jit_sites(code, callee_bytes.len(), false)
+                else {
+                    continue;
+                };
+                deps.extend(callee_deps);
+                callees.push(Callee {
+                    code,
+                    args,
+                    bytes: callee_bytes,
+                    locals: callee_header.local_count as usize,
+                    literals: count,
+                    sites: callee_sites,
+                });
+            }
+        }
+        let inlines: Vec<crate::jit::Inline> = callees
+            .iter()
+            .map(|c| crate::jit::Inline {
+                code: c.code,
+                args: c.args,
+                bytes: &c.bytes,
+                local_count: c.locals,
+                literal_count: c.literals,
+                sites: &c.sites,
+            })
+            .collect();
         let unit = crate::jit::Unit {
             sites: &sites,
+            index,
+            inlines: &inlines,
+            trap: jit_trap,
             object: crate::object::raw::layout(),
             bytes: &bytes,
             local_count: header.local_count as usize,
@@ -2667,6 +2784,31 @@ impl Vm {
             site.n,
             case.how
         )
+    }
+
+    /// A method inlined in the code `index` leaves to the interpreter at
+    /// its instruction `ip`, its frame pushed by the compiled code: the
+    /// helper runs the instruction and the code does not go on. Counted:
+    /// code that does this too often is discarded, and compiled the next
+    /// time with nothing inlined.
+    fn jit_trap(&mut self, ip: usize, depth: usize, index: usize) -> u64 {
+        const TOO_OFTEN: u32 = 100;
+        self.jit_traps += 1;
+        if let Some(e) = self.heap.codes.get_mut(index) {
+            e.traps = e.traps.saturating_add(1);
+            if e.traps >= TOO_OFTEN && !e.flat && e.jit > 0 {
+                e.flat = true;
+                let slot = e.jit as usize - 1;
+                e.jit = 0;
+                (e.stale, e.misses, e.recompiles) = (false, 0, 0);
+                if let Some(about) = self.jit_about.get_mut(slot) {
+                    about.2 = false;
+                }
+                self.jit_targets[index] = crate::jit::Target::NONE;
+                self.jit_changes += 1;
+            }
+        }
+        self.jit_step(ip, depth, u64::MAX)
     }
 
     /// The helper's work ([`crate::jit::Step`]).
