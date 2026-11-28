@@ -2302,7 +2302,9 @@ impl Vm {
         }
         let mut callees: Vec<Callee> = Vec::new();
         if !self.heap.codes[index].flat {
-            for (code, callee, args) in calls {
+            // What those call in turn is offered too.
+            let mut calls: alloc::collections::VecDeque<_> = calls.into();
+            while let Some((code, callee, args)) = calls.pop_front() {
                 if code == index
                     || callees.len() >= MAX_INLINES
                     || callees.iter().any(|c| c.code == code)
@@ -2326,12 +2328,13 @@ impl Vm {
                     .heap
                     .array_elements(callee_literals)
                     .map_or(0, <[Value]>::len);
-                let Some((callee_sites, callee_deps, _)) =
+                let Some((callee_sites, callee_deps, callee_calls)) =
                     self.jit_sites(code, callee_bytes.len(), false)
                 else {
                     continue;
                 };
                 deps.extend(callee_deps);
+                calls.extend(callee_calls);
                 callees.push(Callee {
                     code,
                     args,

@@ -737,7 +737,7 @@ pub struct Unit<'a> {
 
 impl<'a> Unit<'a> {
     /// The unit as it is for the method that may be inlined, `k`: its
-    /// bytecode and sites, and nothing inlined into it.
+    /// bytecode and sites.
     pub(crate) fn callee(&self, k: usize) -> Option<Unit<'a>> {
         let inline = self.inlines.get(k)?;
         Some(Unit {
@@ -746,7 +746,6 @@ impl<'a> Unit<'a> {
             literal_count: inline.literal_count,
             sites: inline.sites,
             index: inline.code,
-            inlines: &[],
             ..*self
         })
     }
@@ -1376,56 +1375,66 @@ impl<'a, 'u> Emitter<'a, 'u> {
         Some(())
     }
 
-    /// Writes the frame of the inlined method of `scope` above the
-    /// frame's, as the interpreter would have pushed it at the send, at
-    /// instruction `ip`, and answers where. The frame is not yet the top
-    /// one.
-    fn record(&mut self, scope: usize, receiver: ir::Value, ip: usize) -> Option<ir::Value> {
+    /// Writes the frame of the inlined method of scope `index` above the
+    /// frame's, below it those of the inlined methods it is inlined in,
+    /// as the interpreter would have pushed them at their sends: each at
+    /// the instruction after the send of the next, the last at `ip`.
+    /// Their receivers are in `state`. Answers where the last is; it is
+    /// not yet the top frame.
+    fn record(&mut self, index: usize, state: &State, ip: usize) -> Option<ir::Value> {
         let (u, graph) = (self.u, self.graph);
         let (f, fl) = (Self::flags(), u.frame);
-        let serial = (*self.serials.get(scope)?)?;
-        let scope = &graph.scopes[scope];
-        let code = u.inlines.get(scope.inline?)?.code;
-        let at = |field: i64| {
-            i32::try_from(i64::try_from(code).ok()?.checked_mul(TARGET_SIZE)? + field).ok()
-        };
+        let chain = graph.chain(index);
         let frame = self.b.use_var(self.frame);
-        let callee = self.b.ins().iadd_imm_s(frame, i64::from(fl.size));
-        let next_ip = self.b.ins().iconst(I64, scope.next as i64);
-        self.b.ins().store(f, next_ip, frame, fl.ip);
-        let targets = self.reg(REGS_TARGETS);
-        let method = self.b.ins().load(I64, f, targets, at(TARGET_METHOD)?);
-        let literals = self.b.ins().load(I64, f, targets, at(TARGET_LITERALS)?);
-        let mixin = self.b.ins().load(I64, f, targets, at(TARGET_MIXIN)?);
         let lp = self.b.ins().load(I64, f, frame, fl.lp);
-        let bp = self.b.ins().iadd_imm_s(lp, scope.bp as i64);
-        let callee_lp = self.b.ins().iadd_imm_s(lp, scope.base as i64);
+        let targets = self.reg(REGS_TARGETS);
         let zero = self.b.ins().iconst(I64, 0);
         let zero32 = self.b.ins().iconst(ir::types::I32, 0);
-        let count = self.b.ins().iconst(I64, scope.args as i64);
-        let site_code = self
-            .b
-            .ins()
-            .iconst(ir::types::I32, i64::try_from(code + 1).ok()?);
-        let ip = self.b.ins().iconst(I64, ip as i64);
-        for (v, offset) in [
-            (serial, fl.serial),
-            (method, fl.method),
-            (literals, fl.literals),
-            (mixin, fl.mixin),
-            (receiver, fl.receiver),
-            (zero, fl.activation),
-            (zero, fl.closure),
-            (zero32, fl.code),
-            (site_code, fl.site_code),
-            (bp, fl.bp),
-            (count, fl.arg_count),
-            (callee_lp, fl.lp),
-            (ip, fl.ip),
-        ] {
-            self.b.ins().store(f, v, callee, offset);
+        let mut below = frame;
+        for (k, &s) in chain.iter().enumerate() {
+            let serial = (*self.serials.get(s)?)?;
+            let scope = &graph.scopes[s];
+            let code = u.inlines.get(scope.inline?)?.code;
+            let at = |field: i64| {
+                i32::try_from(i64::try_from(code).ok()?.checked_mul(TARGET_SIZE)? + field).ok()
+            };
+            let receiver = self.val(*state.slots.get(scope.bp)?)?;
+            let callee = self.b.ins().iadd_imm_s(below, i64::from(fl.size));
+            let next_ip = self.b.ins().iconst(I64, scope.next as i64);
+            self.b.ins().store(f, next_ip, below, fl.ip);
+            let method = self.b.ins().load(I64, f, targets, at(TARGET_METHOD)?);
+            let literals = self.b.ins().load(I64, f, targets, at(TARGET_LITERALS)?);
+            let mixin = self.b.ins().load(I64, f, targets, at(TARGET_MIXIN)?);
+            let bp = self.b.ins().iadd_imm_s(lp, scope.bp as i64);
+            let callee_lp = self.b.ins().iadd_imm_s(lp, scope.base as i64);
+            let count = self.b.ins().iconst(I64, scope.args as i64);
+            let site_code = self
+                .b
+                .ins()
+                .iconst(ir::types::I32, i64::try_from(code + 1).ok()?);
+            for (v, offset) in [
+                (serial, fl.serial),
+                (method, fl.method),
+                (literals, fl.literals),
+                (mixin, fl.mixin),
+                (receiver, fl.receiver),
+                (zero, fl.activation),
+                (zero, fl.closure),
+                (zero32, fl.code),
+                (site_code, fl.site_code),
+                (bp, fl.bp),
+                (count, fl.arg_count),
+                (callee_lp, fl.lp),
+            ] {
+                self.b.ins().store(f, v, callee, offset);
+            }
+            if k + 1 == chain.len() {
+                let ip = self.b.ins().iconst(I64, ip as i64);
+                self.b.ins().store(f, ip, callee, fl.ip);
+            }
+            below = callee;
         }
-        Some(callee)
+        (below != frame).then_some(below)
     }
 
     /// Leaves the block for the instruction of `state`, which the stack
@@ -1443,8 +1452,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let u = self.u;
         let f = Self::flags();
         let scope = &self.graph.scopes[block.scope];
-        let receiver = self.val(*state.slots.get(scope.bp)?)?;
-        let callee = self.record(block.scope, receiver, state.ip)?;
+        let callee = self.record(block.scope, state, state.ip)?;
         let ip = self.b.ins().iconst(I64, state.ip as i64);
         self.b.ins().store(f, callee, self.regs, REGS_FRAME);
         let depth = self
@@ -1500,7 +1508,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
             .load(I64, f, targets, i32::try_from(offset).ok()?);
         self.guard(there, slow);
         let frame = self.b.use_var(self.frame);
-        let callee = self.b.ins().iadd_imm_s(frame, i64::from(fl.size));
+        let level = i64::try_from(graph.scopes[scope].level).ok()?;
+        let callee = self.b.ins().iadd_imm_s(frame, level * i64::from(fl.size));
         let limit = self.reg(REGS_FRAMES_LIMIT);
         let fits = self.b.ins().icmp(IntCC::UnsignedLessThan, callee, limit);
         self.guard(fits, slow);
@@ -1601,6 +1610,54 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     self.b.seal_block(fast);
                     let args = self.b.use_var(self.args);
                     self.b.ins().load(I64, Self::flags(), args, -(8 * p as i32))
+                }
+                Op::Indirect { vector, index } | Op::SetIndirect { vector, index, .. } => {
+                    let state = node.state.as_ref()?;
+                    let (f, o) = (Self::flags(), u.object);
+                    let stored = match node.op {
+                        Op::SetIndirect { value, .. } => Some(self.val(value)?),
+                        _ => None,
+                    };
+                    let vector = self.val(vector)?;
+                    // An Array (one that may be written) with the element.
+                    let slow = self.b.create_block();
+                    let tag = self.b.ins().band_imm_u(vector, 1);
+                    self.guard(tag, slow);
+                    let header = self.b.ins().load(I64, f, vector, o.header);
+                    let mask = if stored.is_some() {
+                        o.array_writable_mask
+                    } else {
+                        o.array_mask
+                    };
+                    let bits = self.b.ins().band_imm_u(header, mask as i64);
+                    let array = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.array as i64);
+                    self.guard(array, slow);
+                    let size = self.b.ins().load(ir::types::I32, f, vector, o.size);
+                    let has =
+                        self.b
+                            .ins()
+                            .icmp_imm_u(IntCC::UnsignedGreaterThan, size, index as i64);
+                    self.guard(has, slow);
+                    let offset = o.slots + 8 * i32::try_from(index).ok()?;
+                    let v = match stored {
+                        Some(v) => {
+                            self.barrier(vector)?;
+                            self.b.ins().store(f, v, vector, offset);
+                            v
+                        }
+                        None => self.b.ins().load(I64, f, vector, offset),
+                    };
+                    let on = self.b.create_block();
+                    self.b.ins().jump(on, &[]);
+                    // Anything else: the interpreter's.
+                    self.b.switch_to_block(slow);
+                    self.b.seal_block(slow);
+                    self.b.set_cold_block(slow);
+                    self.flush(block, state)?;
+                    self.trap(block, state, None)?;
+                    self.b.switch_to_block(on);
+                    self.b.seal_block(on);
+                    v
                 }
                 Op::Small { k, x, y } => {
                     let next = node.state.as_ref()?.ip + 1;
@@ -3469,8 +3526,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         }
         let scope = &self.graph.scopes[index];
         let state = self.graph.nodes[send.node].state.as_ref()?;
-        let receiver = self.operand(scope.bp)?;
-        let callee = self.record(index, receiver, state.ip)?;
+        let callee = self.record(index, state, state.ip)?;
         self.max_depth = self.max_depth.max(d + 2);
         let outer = self.b.use_var(self.frame);
         let base = self.b.use_var(self.base);
@@ -3514,11 +3570,19 @@ impl<'a, 'u> Emitter<'a, 'u> {
         }
         let (f, fl) = (Self::flags(), self.u.frame);
         let top = self.reg(REGS_FRAME);
-        let activation = self.b.ins().load(I64, f, top, fl.activation);
-        let there = self.target(index, TARGET_CODE)?;
-        let none = self.b.ins().icmp_imm_u(IntCC::Equal, activation, 0);
-        let zero = self.b.ins().iconst(I64, 0);
-        let plain = self.b.ins().select(none, there, zero);
+        // Every inlined method's frame down to the frame compiled.
+        let chain = self.graph.chain(index);
+        let levels = i64::try_from(chain.len()).ok()?;
+        let mut plain = self.b.ins().iconst(I64, 1);
+        for (k, &s) in chain.iter().rev().enumerate() {
+            let offset = i32::try_from(k).ok()? * -fl.size + fl.activation;
+            let activation = self.b.ins().load(I64, f, top, offset);
+            let there = self.target(s, TARGET_CODE)?;
+            let none = self.b.ins().icmp_imm_u(IntCC::Equal, activation, 0);
+            let zero = self.b.ins().iconst(I64, 0);
+            let there = self.b.ins().select(none, there, zero);
+            plain = self.b.ins().select(there, plain, zero);
+        }
         let (pop, stay) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(plain, pop, &[], stay, &[]);
         self.b.switch_to_block(stay);
@@ -3535,7 +3599,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.ins().jump(self.leave, &[]);
         self.b.switch_to_block(pop);
         self.b.seal_block(pop);
-        let outer = self.b.ins().iadd_imm_s(top, -i64::from(fl.size));
+        let outer = self.b.ins().iadd_imm_s(top, -levels * i64::from(fl.size));
         self.b.ins().store(f, outer, self.regs, REGS_FRAME);
         self.reload();
         let after = self.graph.block_at(index, next)?;
@@ -3914,6 +3978,46 @@ mod tests {
         assert_eq!(stack[3], stack[2]);
     }
 
+    #[test]
+    fn a_shared_local_is_read_where_it_is_kept() {
+        let _one = one();
+        let Some(mut jit) = Jit::new() else { return };
+        // Element 1 of the Array in local 0, returned.
+        let code = [op::PUSH_INDIRECT_LOCAL, 1, 0, op::RETURN_TOP];
+        let mut u = unit(&code, 1);
+        u.step = noting;
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        // The read is a node of the one block, which the frame is not
+        // written for.
+        assert_eq!(g.blocks.len(), 1);
+        assert!(g.out.iter().all(|&out| !out));
+        let read = Op::Indirect {
+            vector: Value::Param(0),
+            index: 1,
+        };
+        assert_eq!(g.nodes[0].op, read);
+        let c = jit.compile(&u).expect("compiles");
+        // An Array of two elements: its header, its size, the elements.
+        let array = [3u64, 2, 555, 777];
+        let mut stack = [0u64; 16];
+        let mut frame = [0u64; 12];
+        frame[5] = 2;
+        stack[2] = array.as_ptr() as u64 + 1;
+        let mut regs = regs(&mut stack, &mut frame);
+        FIRST.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!((c.entry)(&mut regs, 0), RETURNED);
+        assert_eq!(stack[0], 777);
+        assert_eq!(stack[3], 0);
+        assert_eq!(FIRST.load(core::sync::atomic::Ordering::Relaxed), u64::MAX);
+        // An Array too short: the interpreter's, at that instruction.
+        let short = [3u64, 1, 555, 777];
+        let mut stack = [0u64; 16];
+        stack[2] = short.as_ptr() as u64 + 1;
+        let mut regs = self::regs(&mut stack, &mut frame);
+        assert_eq!((c.entry)(&mut regs, 0), 0);
+        assert_eq!(FIRST.load(core::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     /// One at a time: the tests that note what the helpers were called
     /// with share where it is noted.
     fn one() -> std::sync::MutexGuard<'static, ()> {
@@ -4061,6 +4165,111 @@ mod tests {
         let top = regs.frame as isize - frames.as_ptr() as isize;
         assert_eq!(top, -96);
         assert_eq!(regs.room, 4);
+    }
+
+    /// Runs `local 0 foo` returned, where foo (code 7) answers
+    /// `self bar` and bar (code 8) has the bytecode given, both inlined
+    /// for receivers of lineage 5, on such a receiver. Answers as
+    /// [`inlined`] does, with three frames.
+    #[allow(clippy::type_complexity)]
+    fn nested(bar: &[u8]) -> Option<(u64, [u64; 16], [u64; 36], u64, usize, u64)> {
+        let _one = one();
+        let mut jit = Jit::new()?;
+        let foo = [op::PUSH_SELF, 64, op::RETURN_TOP];
+        let calls_bar = site(Action::Call { code: 8, locals: 0 });
+        let inlines = [
+            Inline {
+                code: 7,
+                args: 0,
+                bytes: &foo,
+                local_count: 0,
+                literal_count: 0,
+                sites: &calls_bar,
+            },
+            Inline {
+                code: 8,
+                args: 0,
+                bytes: bar,
+                local_count: 0,
+                literal_count: 0,
+                sites: &[],
+            },
+        ];
+        let code = [120, 64, op::RETURN_TOP];
+        let calls_foo = site(Action::Call { code: 7, locals: 0 });
+        let mut u = unit(&code, 1);
+        u.sites = &calls_foo;
+        u.inlines = &inlines;
+        (u.trap, u.step) = (leaving, leaving);
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        assert_eq!(g.scopes.len(), 3, "both methods are inlined");
+        assert_eq!((g.scopes[2].parent, g.scopes[2].level), (1, 2));
+        let c = jit.compile(&u).expect("compiles");
+        let object = [5u64 << 40, 1, 777];
+        let mut stack = [0u64; 16];
+        let mut frames = [0u64; 36];
+        frames[5] = 2;
+        stack[2] = object.as_ptr() as u64 + 1;
+        let mut targets = [Target::NONE; 9];
+        (targets[7].code, targets[7].method) = (1, 9001);
+        (targets[8].code, targets[8].method) = (1, 9002);
+        let mut serial = 40u64;
+        let mut regs = regs(&mut stack, &mut frames);
+        regs.targets = targets.as_mut_ptr();
+        regs.frames_limit = usize::MAX as *mut u8;
+        regs.serial = &raw mut serial;
+        LEFT.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+        let status = (c.entry)(&mut regs, 0);
+        let left = LEFT.load(core::sync::atomic::Ordering::Relaxed);
+        let top = (regs.frame as usize).wrapping_sub(frames.as_ptr() as usize);
+        Some((status, stack, frames, serial, top, left))
+    }
+
+    #[test]
+    fn a_method_is_inlined_in_an_inlined_method() {
+        // bar answers 1 + 2.
+        let Some((status, stack, frames, serial, top, left)) =
+            nested(&[162, 163, 176, op::RETURN_TOP])
+        else {
+            return;
+        };
+        assert_eq!(status, RETURNED);
+        assert_eq!(stack[0], 3 << 1);
+        // No frame was pushed, but two serial numbers were taken; nothing
+        // was written to the stack; the code did not leave.
+        assert_eq!(serial, 42);
+        assert!(frames[12..].iter().all(|&w| w == 0));
+        assert_eq!(stack[3..], [0; 13]);
+        assert_eq!(left, u64::MAX);
+        assert_eq!(top as isize, -96);
+    }
+
+    #[test]
+    fn leaving_a_method_inlined_in_another_pushes_both_frames() {
+        // bar answers 1 + self, and self is no SmallInteger: the send of
+        // `+` is the helper's, in bar's frame, above foo's.
+        let Some((status, stack, frames, serial, top, left)) =
+            nested(&[162, op::PUSH_SELF, 176, op::RETURN_TOP])
+        else {
+            return;
+        };
+        // The helper was called at the send with two operands, and said
+        // to leave.
+        assert_eq!(status, 0);
+        assert_eq!(left, 2 << 8 | 2);
+        assert_eq!(serial, 42);
+        assert_eq!(top, 2 * 96);
+        // The caller is at the instruction after its send; foo's frame is
+        // at the one after its own; bar's at the send.
+        assert_eq!(frames[11], 2);
+        let (foo, bar) = (&frames[12..24], &frames[24..36]);
+        assert_eq!((foo[6], foo[7], foo[11]), (40, 9001, 2));
+        assert_eq!((bar[6], bar[7], bar[11]), (41, 9002, 2));
+        // Each with its receiver, where its answer goes and its locals.
+        assert_eq!((foo[0], foo[3], foo[5]), (stack[2], 3, 4));
+        assert_eq!((bar[0], bar[3], bar[5]), (stack[2], 4, 5));
+        // And the stack: the receiver twice, then bar's operands.
+        assert_eq!(stack[3..7], [stack[2], stack[2], 1 << 1, stack[2]]);
     }
 
     #[test]

@@ -19,6 +19,8 @@
 //!
 //! - An instruction the helper runs, or an allocation, ends its block
 //!   ([`End::Out`]).
+//! - A local that closures share is read and written where it is kept
+//!   ([`Op::Indirect`]); if it is not kept as expected, the code leaves.
 //! - A send whose site has feedback is a node ([`Op::Send`]) with the
 //!   receiver and arguments as values. Where the feedback's case needs no
 //!   frame (an accessor, a native done in line) the answer is a value
@@ -26,7 +28,7 @@
 //!   or a closure, the frame is written just before the call.
 //!
 //! **Inlining.** Where a send's case is a small method with no loop, no
-//! closure, no allocation of its own and at most one send that calls, the method's blocks are in the
+//! closure, no allocation of its own and at most two sends that call, the method's blocks are in the
 //! graph ([`Scope`]), and the send goes to them instead of calling. The
 //! method's slots follow the caller's, where the interpreter would have
 //! them: the receiver in place or put below the arguments, the arguments,
@@ -34,9 +36,13 @@
 //! are edges to the block after the send, with the answer where the
 //! receiver was.
 //!
+//! A send in an inlined method may have a method inlined in turn, three
+//! deep at most, and never a method into itself.
+//!
 //! A send in an inlined method whose case calls a method or a closure
-//! pushes the inlined method's frame first, as the interpreter would have
-//! pushed it, and takes it off again when the call returns: the block
+//! pushes the inlined method's frame first (and those of the methods it
+//! is inlined in), as the interpreter would have pushed them, and takes
+//! them off again when the call returns: the block
 //! after such a send is then entered from the stack, like a block of the
 //! method compiled, though only from there.
 //!
@@ -90,6 +96,25 @@ pub enum Op {
     /// A parameter of the frame, counted from the last. A frame with fewer
     /// leaves to the interpreter ([`Node::state`]).
     Parameter(usize),
+    /// A local kept in an Array that closures share: element `index` of
+    /// `vector`, if that is an Array with such an element. Otherwise the
+    /// code leaves to the interpreter ([`Node::state`]).
+    Indirect {
+        /// The Array.
+        vector: Value,
+        /// Which element.
+        index: usize,
+    },
+    /// [`Op::Indirect`], written: `value` becomes the element, and is the
+    /// node's value.
+    SetIndirect {
+        /// The Array.
+        vector: Value,
+        /// Which element.
+        index: usize,
+        /// What is stored.
+        value: Value,
+    },
     /// Common send `k` (`+` is 0) of two values, computed here when both
     /// are SmallIntegers and the result is one. Otherwise it is a send
     /// like [`Op::Send`]. The node is its block's last.
@@ -241,6 +266,10 @@ pub struct Scope {
     /// Which of the unit's methods to inline it is; `None` for the method
     /// compiled.
     pub inline: Option<usize>,
+    /// The scope of the method whose send it is inlined at.
+    pub parent: usize,
+    /// How many methods deep it is inlined: 0 for the method compiled.
+    pub level: usize,
     /// The slot that is the method's first local.
     pub base: usize,
     /// The slot that holds its receiver, where its answer goes.
@@ -280,9 +309,13 @@ pub struct Graph {
 pub const MAX_INLINE_BYTES: usize = 64;
 
 /// The most sends that call in a method inlined: each pushes the
-/// method's frame, so with two a call of the method itself costs less
-/// (measured: DeltaBlue is 7% slower with no limit, 4% faster with one).
-const MAX_INLINE_CALLS: usize = 1;
+/// method's frame, and the code grows with each (measured: with two,
+/// DeltaBlue is 5% faster than with none; with no limit it gains
+/// nothing and the code is a third larger again).
+const MAX_INLINE_CALLS: usize = 2;
+
+/// How deep methods are inlined in one another.
+const MAX_LEVELS: usize = 3;
 
 /// The most methods inlined into one.
 const MAX_INLINES: usize = 16;
@@ -336,6 +369,9 @@ fn kind(u: &Unit, ip: usize) -> Kind {
         | op::POP_INTO_LOCAL
         | op::STORE_INTO_LOCAL
         | op::PUSH_LITERAL
+        | op::PUSH_INDIRECT_LOCAL
+        | op::POP_INTO_INDIRECT_LOCAL
+        | op::STORE_INTO_INDIRECT_LOCAL
         | op::PUSH_NIL
         | op::PUSH_FALSE
         | op::PUSH_TRUE
@@ -434,6 +470,8 @@ impl Graph {
             nodes: Vec::new(),
             scopes: vec![Scope {
                 inline: None,
+                parent: 0,
+                level: 0,
                 base: 0,
                 bp: 0,
                 args: 0,
@@ -444,18 +482,22 @@ impl Graph {
             warm,
             deepest: 0,
         };
-        let mut candidates = Vec::new();
+        let mut candidates = std::collections::VecDeque::new();
         for start in 0..n {
             if leader[start] {
                 let block = g.block(u, depth, &leader, 0, start, &mut candidates)?;
                 g.blocks.push(block);
             }
         }
-        for c in candidates {
+        // Nearest the method first: the sends of an inlined method are
+        // candidates in turn.
+        while let Some(c) = candidates.pop_front() {
             if g.scopes.len() > MAX_INLINES {
                 break;
             }
-            g.inline(u, c);
+            if let Some(more) = g.inline(u, c) {
+                candidates.extend(more);
+            }
         }
         g.clean();
         g.live();
@@ -472,6 +514,28 @@ impl Graph {
         Some((*self.scopes.get(scope)?.at.get(ip)?)? as usize)
     }
 
+    /// The scopes from the method compiled's send down to `scope`: the
+    /// inlined methods whose frames there would be at a point in `scope`,
+    /// outermost first. None for the method compiled.
+    pub fn chain(&self, scope: usize) -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut s = scope;
+        while s != 0 {
+            chain.push(s);
+            s = self.scopes[s].parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Whether the method to inline `inline` is that of `scope` or of a
+    /// scope it is inlined in: a method is not inlined into itself.
+    fn within(&self, scope: usize, inline: usize) -> bool {
+        self.chain(scope)
+            .iter()
+            .any(|&s| self.scopes[s].inline == Some(inline))
+    }
+
     fn node(&mut self, op: Op, state: Option<State>) -> Value {
         self.nodes.push(Node { op, state });
         Value::Node(self.nodes.len() as u32 - 1)
@@ -479,7 +543,7 @@ impl Graph {
 
     /// Puts the method of candidate `c` in the graph, if it is one that
     /// needs no frame: its blocks, and the edge to them from the send.
-    fn inline(&mut self, unit: &Unit, c: Candidate) -> Option<()> {
+    fn inline(&mut self, unit: &Unit, c: Candidate) -> Option<Vec<Candidate>> {
         let u = unit.callee(c.inline)?;
         if u.bytes.len() > MAX_INLINE_BYTES {
             return None;
@@ -512,8 +576,12 @@ impl Graph {
             }
         }
         let scope = self.scopes.len();
+        let parent = self.blocks[c.block].scope;
+        let mut found = Vec::new();
         self.scopes.push(Scope {
             inline: Some(c.inline),
+            parent,
+            level: self.scopes[parent].level + 1,
             base,
             bp,
             args,
@@ -523,7 +591,7 @@ impl Graph {
         let mut built = Some(());
         for start in 0..u.bytes.len() {
             if leader[start] {
-                match self.block(&u, &depth, &leader, scope, start, &mut Vec::new()) {
+                match self.block(&u, &depth, &leader, scope, start, &mut found) {
                     Some(block) => self.blocks.push(block),
                     None => {
                         built = None;
@@ -553,7 +621,7 @@ impl Graph {
         let from = &mut self.blocks[c.block];
         from.inlined.push((c.case, from.edges.len(), scope));
         from.edges.push(Edge { to: first, slots });
-        Some(())
+        Some(found)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -564,12 +632,12 @@ impl Graph {
         leader: &[bool],
         scope: usize,
         start: usize,
-        candidates: &mut Vec<Candidate>,
+        candidates: &mut impl Extend<Candidate>,
     ) -> Option<Block> {
         let bytes = u.bytes;
-        let (base, bp, args, after) = {
+        let (base, bp, args, after, parent, level) = {
             let s = &self.scopes[scope];
-            (s.base, s.bp, s.args, s.next)
+            (s.base, s.bp, s.args, s.next, s.parent, s.level)
         };
         let inlined = scope != 0;
         let entry = base + depth[start] as usize;
@@ -621,23 +689,28 @@ impl Graph {
                     // operands: the receiver, if it is the frame's, and
                     // nil for its locals.
                     let mut wanted = Vec::new();
-                    if !inlined {
+                    if level < MAX_LEVELS {
                         for (case, c) in s.cases.iter().enumerate() {
                             if let Action::Call { code, locals } = c.action
                                 && c.path.is_none()
                                 && let Some(inline) = u.inlines.iter().position(|i| i.code == code)
                                 && u.inlines[inline].args == s.args
                                 && u.inlines[inline].local_count == locals
+                                && !self.within(scope, inline)
                             {
                                 wanted.push((case, inline));
                             }
                         }
                     }
                     if !wanted.is_empty() {
-                        let receiver = self.node(Op::Receiver, None);
+                        let receiver = if inlined {
+                            slots[bp]
+                        } else {
+                            self.node(Op::Receiver, None)
+                        };
                         let nil = self.node(Op::Nil, None);
                         for (case, inline) in wanted {
-                            candidates.push(Candidate {
+                            candidates.extend([Candidate {
                                 block: self.block_at(scope, start)?,
                                 case,
                                 inline,
@@ -646,7 +719,7 @@ impl Graph {
                                 receiver,
                                 nil,
                                 next,
-                            });
+                            }]);
                         }
                     }
                     let v = self.node(Op::Send { site, taken }, Some(before));
@@ -731,7 +804,7 @@ impl Graph {
                         };
                         slots.truncate(bp);
                         slots.push(answer);
-                        let to = self.block_at(0, after)?;
+                        let to = self.block_at(parent, after)?;
                         edges.push(Edge { to, slots });
                         break End::Jump(to);
                     }
@@ -781,6 +854,31 @@ impl Graph {
                     136..=143 | op::STORE_INTO_LOCAL => {
                         let i = local(opcode, op::STORE_INTO_LOCAL, b1, d)?;
                         slots[base + i] = *slots.last()?;
+                    }
+                    op::PUSH_INDIRECT_LOCAL => {
+                        if b2 >= d {
+                            return None;
+                        }
+                        let vector = slots[base + b2];
+                        let op = Op::Indirect { vector, index: b1 };
+                        let v = self.node(op, Some(state(&slots)));
+                        slots.push(v);
+                    }
+                    op::POP_INTO_INDIRECT_LOCAL | op::STORE_INTO_INDIRECT_LOCAL => {
+                        if b2 >= d.checked_sub(1)? {
+                            return None;
+                        }
+                        let (vector, value) = (slots[base + b2], *slots.last()?);
+                        let index = b1;
+                        let op = Op::SetIndirect {
+                            vector,
+                            index,
+                            value,
+                        };
+                        self.node(op, Some(state(&slots)));
+                        if opcode == op::POP_INTO_INDIRECT_LOCAL {
+                            slots.pop()?;
+                        }
                     }
                     144..=151 | op::PUSH_LITERAL => {
                         let i = if opcode == op::PUSH_LITERAL {
@@ -893,11 +991,16 @@ impl Graph {
                     live[k as usize] = true;
                 }
             };
-            // Leaving an inlined method takes its receiver, for the frame.
-            let receiver = (block.scope != 0).then(|| self.scopes[block.scope].bp);
+            // Leaving an inlined method takes its receiver, and those of
+            // the methods it is inlined in, for their frames.
+            let receivers: Vec<usize> = self
+                .chain(block.scope)
+                .iter()
+                .map(|&s| self.scopes[s].bp)
+                .collect();
             let written = |state: &State, used: &mut dyn FnMut(Value)| {
                 for (k, &v) in state.slots.iter().enumerate() {
-                    if block.dirty(k, v) || receiver == Some(k) {
+                    if block.dirty(k, v) || receivers.contains(&k) {
                         used(v);
                     }
                 }
@@ -907,6 +1010,11 @@ impl Graph {
                     Op::Small { x, y, .. } => {
                         used(x);
                         used(y);
+                    }
+                    Op::Indirect { vector, .. } => used(vector),
+                    Op::SetIndirect { vector, value, .. } => {
+                        used(vector);
+                        used(value);
                     }
                     Op::Send { taken, .. } => {
                         if let Some(state) = &node.state {
