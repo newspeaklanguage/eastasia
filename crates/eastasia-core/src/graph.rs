@@ -27,8 +27,8 @@
 //!   like any other and the frame is not touched; where it calls a method
 //!   or a closure, the frame is written just before the call.
 //!
-//! **Inlining.** Where a send's case is a small method with no loop, no
-//! closure, no allocation of its own and at most two sends that call, the method's blocks are in the
+//! **Inlining.** Where a send's case is a small method that makes no
+//! closure, allocates nothing itself and has at most two sends that call, the method's blocks are in the
 //! graph ([`Scope`]), and the send goes to them instead of calling. The
 //! method's slots follow the caller's, where the interpreter would have
 //! them: the receiver in place or put below the arguments, the arguments,
@@ -36,8 +36,21 @@
 //! are edges to the block after the send, with the answer where the
 //! receiver was.
 //!
-//! A send in an inlined method may have a method inlined in turn, three
+//! A send in an inlined method may have a method inlined in turn, four
 //! deep at most, and never a method into itself.
+//!
+//! **Closures.** A closure is made by an instruction of the method
+//! compiled, and [`Block::known`] says which slots hold one made by which
+//! instruction. Where a send of `value` has such a closure as its
+//! receiver (in the method, or in a method inlined into it that was
+//! given the closure) the closure's body is inlined like a method: a
+//! scope whose code is the method compiled's, whose receiver is that
+//! method's, and whose first locals are the values the closure holds,
+//! read from it. A body that returns non-locally or makes a closure is
+//! not inlined.
+//!
+//! An inlined method may have a loop, but then no send of its own may
+//! call: what its sends call is inlined, or the method is not.
 //!
 //! A send in an inlined method whose case calls a method or a closure
 //! pushes the inlined method's frame first (and those of the methods it
@@ -96,6 +109,14 @@ pub enum Op {
     /// A parameter of the frame, counted from the last. A frame with fewer
     /// leaves to the interpreter ([`Node::state`]).
     Parameter(usize),
+    /// Value `index` of those the closure `closure` holds: a local of the
+    /// closure's body, when the body is inlined.
+    Copied {
+        /// The closure.
+        closure: Value,
+        /// Which value.
+        index: usize,
+    },
     /// A local kept in an Array that closures share: element `index` of
     /// `vector`, if that is an Array with such an element. Otherwise the
     /// code leaves to the interpreter ([`Node::state`]).
@@ -249,6 +270,13 @@ pub struct Block {
     /// The slots the stack is known to hold on entry, whichever way the
     /// block is entered.
     pub clean: Vec<bool>,
+    /// For each slot on entry: the instruction of the method compiled
+    /// that made the closure it holds, if it is known to hold one,
+    /// whichever way the block is entered.
+    pub known: Vec<Option<usize>>,
+    /// Whether the block's send has been looked at for a closure's body
+    /// to inline.
+    seen: bool,
 }
 
 impl Block {
@@ -264,8 +292,13 @@ impl Block {
 #[derive(Clone, Debug)]
 pub struct Scope {
     /// Which of the unit's methods to inline it is; `None` for the method
-    /// compiled.
+    /// compiled, and for a closure's body, which is that method's code.
     pub inline: Option<usize>,
+    /// For the body of a closure of the method compiled, inlined where
+    /// the closure is called: where the body starts and ends, and how
+    /// many values the closure holds, which are the body's first locals.
+    /// The slot [`Scope::bp`] holds the closure.
+    pub closure: Option<(usize, usize, usize)>,
     /// The scope of the method whose send it is inlined at.
     pub parent: usize,
     /// How many methods deep it is inlined: 0 for the method compiled.
@@ -314,8 +347,10 @@ pub const MAX_INLINE_BYTES: usize = 64;
 /// nothing and the code is a third larger again).
 const MAX_INLINE_CALLS: usize = 2;
 
-/// How deep methods are inlined in one another.
-const MAX_LEVELS: usize = 3;
+/// How deep methods are inlined in one another. (A closure's body
+/// inlined in a loop's method is two deep before any send of its own:
+/// with three, DeltaBlue was 11% slower than with four.)
+const MAX_LEVELS: usize = 4;
 
 /// The most methods inlined into one.
 const MAX_INLINES: usize = 16;
@@ -436,8 +471,10 @@ struct Candidate {
     block: usize,
     /// The case of its site.
     case: usize,
-    /// Which of the unit's methods to inline.
+    /// Which of the unit's methods to inline; or
     inline: usize,
+    /// the instruction that made the closure whose body to inline.
+    closure: Option<usize>,
     /// The stack before the send.
     state: State,
     /// Whether the receiver is on the stack.
@@ -470,6 +507,7 @@ impl Graph {
             nodes: Vec::new(),
             scopes: vec![Scope {
                 inline: None,
+                closure: None,
                 parent: 0,
                 level: 0,
                 base: 0,
@@ -491,12 +529,14 @@ impl Graph {
         }
         // Nearest the method first: the sends of an inlined method are
         // candidates in turn.
+        g.closures(u, &mut candidates);
         while let Some(c) = candidates.pop_front() {
             if g.scopes.len() > MAX_INLINES {
                 break;
             }
             if let Some(more) = g.inline(u, c) {
                 candidates.extend(more);
+                g.closures(u, &mut candidates);
             }
         }
         g.clean();
@@ -544,19 +584,44 @@ impl Graph {
     /// Puts the method of candidate `c` in the graph, if it is one that
     /// needs no frame: its blocks, and the edge to them from the send.
     fn inline(&mut self, unit: &Unit, c: Candidate) -> Option<Vec<Candidate>> {
-        let u = unit.callee(c.inline)?;
-        if u.bytes.len() > MAX_INLINE_BYTES {
-            return None;
-        }
+        let d = c.state.slots.len();
+        // What is inlined: a method, or the body of a closure of the
+        // method compiled.
+        let (u, range, args, locals, closure) = match c.closure {
+            None => {
+                let u = unit.callee(c.inline)?;
+                if u.bytes.len() > MAX_INLINE_BYTES {
+                    return None;
+                }
+                let n = u.bytes.len();
+                (u, 0..n, unit.inlines[c.inline].args, u.local_count, None)
+            }
+            Some(made) => {
+                let Some((copied, 1, Flow::Closure { after, .. })) = effect(unit, made) else {
+                    return None;
+                };
+                let (start, args) = (made + 4, (unit.bytes[made + 1] & 15) as usize);
+                if after - start > MAX_INLINE_BYTES {
+                    return None;
+                }
+                (
+                    *unit,
+                    start..after,
+                    args,
+                    copied,
+                    Some((start, after, copied)),
+                )
+            }
+        };
         let depth = depths(&u)?;
         let (leader, _) = leaders(&u, &depth)?;
-        let args = unit.inlines[c.inline].args;
-        let d = c.state.slots.len();
         let present = usize::from(c.ordinary);
         let bp = d.checked_sub(args + present)?;
         let base = d + 1 - present;
         // The slots as the method finds them: the caller's below the
-        // send's operands, the receiver, the arguments, its locals.
+        // send's operands, the receiver, the arguments, its locals. (A
+        // closure's first locals are the values it holds, which its
+        // first block reads.)
         let mut slots = c.state.slots[..bp].to_vec();
         slots.push(if c.ordinary {
             c.state.slots[bp]
@@ -564,12 +629,12 @@ impl Graph {
             c.receiver
         });
         slots.extend_from_slice(&c.state.slots[d - args..]);
-        slots.resize(base + u.local_count, c.nil);
+        slots.resize(base + locals, c.nil);
         let first = self.blocks.len();
         let (blocks, nodes) = (self.blocks.len(), self.nodes.len());
         let mut at = vec![None; u.bytes.len()];
         let mut count = first as u32;
-        for ip in 0..u.bytes.len() {
+        for ip in range.clone() {
             if leader[ip] {
                 at[ip] = Some(count);
                 count += 1;
@@ -579,7 +644,8 @@ impl Graph {
         let parent = self.blocks[c.block].scope;
         let mut found = Vec::new();
         self.scopes.push(Scope {
-            inline: Some(c.inline),
+            inline: c.closure.is_none().then_some(c.inline),
+            closure,
             parent,
             level: self.scopes[parent].level + 1,
             base,
@@ -589,7 +655,7 @@ impl Graph {
             at,
         });
         let mut built = Some(());
-        for start in 0..u.bytes.len() {
+        for start in range.clone() {
             if leader[start] {
                 match self.block(&u, &depth, &leader, scope, start, &mut found) {
                     Some(block) => self.blocks.push(block),
@@ -612,6 +678,15 @@ impl Graph {
         if calling > MAX_INLINE_CALLS {
             built = None;
         }
+        // A closure's first block reads the values the closure holds:
+        // nothing may come back to it.
+        if closure.is_some()
+            && self.blocks[blocks..]
+                .iter()
+                .any(|b| b.edges.iter().any(|e| e.to == first))
+        {
+            built = None;
+        }
         if built.is_none() {
             self.blocks.truncate(blocks);
             self.nodes.truncate(nodes);
@@ -621,6 +696,53 @@ impl Graph {
         let from = &mut self.blocks[c.block];
         from.inlined.push((c.case, from.edges.len(), scope));
         from.edges.push(Edge { to: first, slots });
+        // A method with a loop: a send in it that calls would push the
+        // method's frame at every turn, which costs more than calling
+        // the method. So what its sends call is inlined now, closures'
+        // bodies first of all, and if a send still calls, the method is
+        // not inlined.
+        let looped = (blocks..self.blocks.len()).any(|b| {
+            self.blocks[b]
+                .edges
+                .iter()
+                .any(|e| (blocks..=b).contains(&e.to))
+        });
+        if looped {
+            let mut queue: std::collections::VecDeque<Candidate> = found.drain(..).collect();
+            self.closures(unit, &mut queue);
+            while let Some(next) = queue.pop_front() {
+                if self.scopes.len() > MAX_INLINES {
+                    break;
+                }
+                if let Some(more) = self.inline(unit, next) {
+                    queue.extend(more);
+                    self.closures(unit, &mut queue);
+                }
+            }
+            let calls = self.blocks[blocks..].iter().any(|b| {
+                b.scope == scope
+                    && b.nodes
+                        .clone()
+                        .last()
+                        .is_some_and(|id| match self.nodes[id].op {
+                            Op::Send { site, .. } => {
+                                u.sites[site].cases.iter().enumerate().any(|(k, case)| {
+                                    case.action.on_frame() && !b.inlined.iter().any(|i| i.0 == k)
+                                })
+                            }
+                            _ => false,
+                        })
+            });
+            if calls {
+                let from = &mut self.blocks[c.block];
+                from.inlined.pop();
+                from.edges.pop();
+                self.blocks.truncate(blocks);
+                self.nodes.truncate(nodes);
+                self.scopes.truncate(scope);
+                return None;
+            }
+        }
         Some(found)
     }
 
@@ -635,17 +757,29 @@ impl Graph {
         candidates: &mut impl Extend<Candidate>,
     ) -> Option<Block> {
         let bytes = u.bytes;
-        let (base, bp, args, after, parent, level) = {
+        let (base, bp, args, after, parent, level, closure) = {
             let s = &self.scopes[scope];
-            (s.base, s.bp, s.args, s.next, s.parent, s.level)
+            (s.base, s.bp, s.args, s.next, s.parent, s.level, s.closure)
         };
         let inlined = scope != 0;
+        // A closure's body is the method compiled's code, and its receiver
+        // that method's.
+        let own = inlined && closure.is_none();
+        let code = if closure.is_some() { 0 } else { scope };
         let entry = base + depth[start] as usize;
         if entry >= NO_ENTRY as usize {
             return None;
         }
         let mut slots: Vec<Value> = (0..entry).map(|k| Value::Param(k as u16)).collect();
         let first = self.nodes.len();
+        if let Some((body, _, copied)) = closure
+            && start == body
+        {
+            for index in 0..copied {
+                let closure = Value::Param(bp as u16);
+                slots[base + index] = self.node(Op::Copied { closure, index }, None);
+            }
+        }
         let mut ip = start;
         let mut edges = Vec::new();
         let end = loop {
@@ -703,7 +837,7 @@ impl Graph {
                         }
                     }
                     if !wanted.is_empty() {
-                        let receiver = if inlined {
+                        let receiver = if own {
                             slots[bp]
                         } else {
                             self.node(Op::Receiver, None)
@@ -714,6 +848,7 @@ impl Graph {
                                 block: self.block_at(scope, start)?,
                                 case,
                                 inline,
+                                closure: None,
                                 state: before.clone(),
                                 ordinary: s.ordinary,
                                 receiver,
@@ -742,10 +877,6 @@ impl Graph {
                         let Flow::Jump(target) = flow else {
                             return None;
                         };
-                        // No loops in an inlined method.
-                        if inlined && target <= ip {
-                            return None;
-                        }
                         let to = self.block_at(scope, target)?;
                         edges.push(Edge { to, slots });
                         break End::Jump(to);
@@ -754,9 +885,6 @@ impl Graph {
                         let Flow::Branch(taken) = flow else {
                             return None;
                         };
-                        if inlined && taken <= ip {
-                            return None;
-                        }
                         let state = state(&slots);
                         if d < 1 {
                             return None;
@@ -799,7 +927,8 @@ impl Graph {
                             op::RETURN_NIL => self.node(Op::Nil, None),
                             op::RETURN_FALSE => self.node(Op::False, None),
                             op::RETURN_TRUE => self.node(Op::True, None),
-                            op::RETURN_SELF => slots[bp],
+                            op::RETURN_SELF if own => slots[bp],
+                            op::RETURN_SELF => self.node(Op::Receiver, None),
                             _ => *slots.last()?,
                         };
                         slots.truncate(bp);
@@ -889,10 +1018,10 @@ impl Graph {
                         if i >= u.literal_count {
                             return None;
                         }
-                        let v = self.node(Op::Literal(scope, i), None);
+                        let v = self.node(Op::Literal(code, i), None);
                         slots.push(v);
                     }
-                    op::PUSH_SELF if inlined => slots.push(slots[bp]),
+                    op::PUSH_SELF if own => slots.push(slots[bp]),
                     op::PUSH_NIL
                     | op::PUSH_FALSE
                     | op::PUSH_TRUE
@@ -904,7 +1033,7 @@ impl Graph {
                                 op::PUSH_FALSE => Op::False,
                                 op::PUSH_TRUE => Op::True,
                                 op::PUSH_SELF => Op::Receiver,
-                                _ => Op::Mixin(scope),
+                                _ => Op::Mixin(code),
                             },
                             None,
                         );
@@ -951,6 +1080,8 @@ impl Graph {
             inlined: Vec::new(),
             live: vec![false; entry],
             clean: vec![true; entry],
+            known: vec![None; entry],
+            seen: false,
         })
     }
 
@@ -978,6 +1109,183 @@ impl Graph {
             if !changed {
                 break;
             }
+        }
+    }
+
+    /// The unit of the method whose code the blocks of `scope` are.
+    pub(crate) fn unit_of<'a>(&self, unit: &Unit<'a>, scope: usize) -> Option<Unit<'a>> {
+        match self.scopes.get(scope)?.inline {
+            Some(k) => unit.callee(k),
+            None => Some(*unit),
+        }
+    }
+
+    /// Finds, for each block, the slots that hold a closure made by a
+    /// known instruction of the method compiled ([`Block::known`]): what
+    /// is true of the frame at that point whoever ran it there, since
+    /// every way the bytecode comes to a block is followed. A block's
+    /// slots are what an edge gives it, or what the frame holds after an
+    /// instruction that happened there, which changes no slot below its
+    /// operands.
+    fn known(&mut self, unit: &Unit) -> Option<()> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum K {
+            Unset,
+            Known(usize),
+            Unknown,
+        }
+        // The ways into a block: from which, what its slots are in the
+        // other's terms, and the slot a closure was just made in.
+        type Way = (usize, usize, Vec<Value>, Option<(usize, usize)>);
+        let mut flows: Vec<Way> = Vec::new();
+        for (p, b) in self.blocks.iter().enumerate() {
+            for e in &b.edges {
+                flows.push((p, e.to, e.slots.clone(), None));
+            }
+            let u = self.unit_of(unit, b.scope)?;
+            if let Some(node) = b.nodes.clone().last().map(|id| &self.nodes[id])
+                && let (Op::Send { .. } | Op::Small { .. }, Some(state)) = (node.op, &node.state)
+            {
+                let taken = match node.op {
+                    Op::Send { taken, .. } => taken,
+                    _ => 2,
+                };
+                let next = state.ip + instruction_length(u.bytes[state.ip]);
+                if let Some(t) = self.block_at(b.scope, next) {
+                    let keep = state.slots.len().checked_sub(taken)?;
+                    flows.push((p, t, state.slots[..keep].to_vec(), None));
+                }
+            }
+            if let End::Out {
+                state,
+                next: Some(next),
+            } = &b.end
+                && let Some(t) = self.block_at(b.scope, *next)
+            {
+                let (taken, _, flow) = effect(&u, state.ip)?;
+                let keep = state.slots.len().checked_sub(taken)?;
+                let made = matches!(flow, Flow::Closure { .. }).then_some((keep, state.ip));
+                flows.push((p, t, state.slots[..keep].to_vec(), made));
+            }
+        }
+        let mut known: Vec<Vec<K>> = self
+            .blocks
+            .iter()
+            .map(|b| vec![K::Unset; b.depth])
+            .collect();
+        // Entered from outside with anything: the method's first block, a
+        // closure's body, a block nothing here leads to.
+        let mut led = vec![false; self.blocks.len()];
+        for f in &flows {
+            led[f.1] = true;
+        }
+        for (t, b) in self.blocks.iter().enumerate() {
+            let body = b.scope == 0
+                && b.ip >= 4
+                && self.out[b.ip - 4]
+                && unit.bytes[b.ip - 4] == op::PUSH_CLOSURE;
+            if !led[t] || (b.scope == 0 && b.ip == 0) || body {
+                known[t].fill(K::Unknown);
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (p, t, slots, made) in &flows {
+                for k in 0..self.blocks[*t].depth {
+                    let from = match made {
+                        Some((at, ip)) if *at == k => K::Known(*ip),
+                        _ => match slots.get(k) {
+                            Some(Value::Param(j)) => known[*p][*j as usize],
+                            _ => K::Unknown,
+                        },
+                    };
+                    let old = known[*t][k];
+                    let new = match (old, from) {
+                        (_, K::Unset) => old,
+                        (K::Unset, x) => x,
+                        (K::Known(a), K::Known(b)) if a == b => old,
+                        _ => K::Unknown,
+                    };
+                    if new != old {
+                        known[*t][k] = new;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (block, known) in self.blocks.iter_mut().zip(known) {
+            block.known = known
+                .into_iter()
+                .map(|k| match k {
+                    K::Known(ip) => Some(ip),
+                    _ => None,
+                })
+                .collect();
+        }
+        Some(())
+    }
+
+    /// Offers, for each send not looked at yet that calls a closure made
+    /// by a known instruction, the closure's body for inlining.
+    fn closures(&mut self, unit: &Unit, candidates: &mut impl Extend<Candidate>) {
+        if self.known(unit).is_none() {
+            return;
+        }
+        for b in 0..self.blocks.len() {
+            if self.blocks[b].seen {
+                continue;
+            }
+            self.blocks[b].seen = true;
+            let block = &self.blocks[b];
+            let scope = &self.scopes[block.scope];
+            // One level deeper than methods go: a closure's body is where
+            // the work of a loop is.
+            if scope.level > MAX_LEVELS {
+                continue;
+            }
+            let Some(u) = self.unit_of(unit, block.scope) else {
+                continue;
+            };
+            let Some(id) = block.nodes.clone().last() else {
+                continue;
+            };
+            let (Op::Send { site, taken }, Some(state)) =
+                (self.nodes[id].op, self.nodes[id].state.clone())
+            else {
+                continue;
+            };
+            let s = &u.sites[site];
+            let Some(case) = s.cases.iter().position(|c| c.action == Action::Value) else {
+                continue;
+            };
+            if !s.ordinary || taken != s.args + 1 {
+                continue;
+            }
+            let Some(&Value::Param(k)) = state.slots.get(state.slots.len() - taken) else {
+                continue;
+            };
+            let Some(made) = block.known[k as usize] else {
+                continue;
+            };
+            if (unit.bytes[made + 1] & 15) as usize != s.args {
+                continue;
+            }
+            let next = state.ip + instruction_length(u.bytes[state.ip]);
+            let nil = self.node(Op::Nil, None);
+            candidates.extend([Candidate {
+                block: b,
+                case,
+                inline: 0,
+                closure: Some(made),
+                state,
+                ordinary: true,
+                receiver: nil,
+                nil,
+                next,
+            }]);
         }
     }
 
@@ -1012,6 +1320,7 @@ impl Graph {
                         used(y);
                     }
                     Op::Indirect { vector, .. } => used(vector),
+                    Op::Copied { closure, .. } => used(closure),
                     Op::SetIndirect { vector, value, .. } => {
                         used(vector);
                         used(value);

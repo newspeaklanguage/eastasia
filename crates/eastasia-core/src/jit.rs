@@ -895,6 +895,8 @@ pub struct Jit {
     pub declined: usize,
     /// Methods inlined into others.
     pub inlined: usize,
+    /// How many closures' bodies have been inlined.
+    pub bodies: usize,
 }
 
 impl Jit {
@@ -917,6 +919,7 @@ impl Jit {
             bytes: 0,
             declined: 0,
             inlined: 0,
+            bodies: 0,
         })
     }
 
@@ -946,7 +949,8 @@ impl Jit {
     fn try_compile(&mut self, u: &Unit) -> Option<Compiled> {
         let depth = depths(u)?;
         let graph = Graph::build(u, &depth)?;
-        let inlined = graph.scopes.len() - 1;
+        let bodies = graph.scopes.iter().filter(|s| s.closure.is_some()).count();
+        let inlined = graph.scopes.len() - 1 - bodies;
         let call_conv = CallConv::triple_default(self.isa.triple());
         let mut signature = Signature::new(call_conv);
         signature.params.extend([AbiParam::new(I64); 2]);
@@ -987,6 +991,7 @@ impl Jit {
             .map(|(ip, &d)| if graph.entry(ip) { d } else { NO_ENTRY })
             .collect();
         self.inlined += inlined;
+        self.bodies += bodies;
         Some(Compiled {
             entry,
             depth: entries.into(),
@@ -1039,6 +1044,11 @@ struct Emitter<'a, 'u> {
     /// For each scope that is an inlined method, once the code that goes
     /// to it is generated: the serial number its frame would have.
     serials: Vec<Option<ir::Value>>,
+    /// For each scope that is inlined: whether its frame has been written
+    /// since the code last went to it. A frame taken off again stays as
+    /// it was: while the scope runs, nothing else is pushed there, and
+    /// whatever may move objects or the frames happens while it is on.
+    written: Vec<Variable>,
     /// For each block of an inlined method that follows a send: where
     /// the code comes back to it from the stack, after a call.
     stubs: Vec<Option<ir::Block>>,
@@ -1106,13 +1116,23 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 main
             })
             .collect();
+        let written: Vec<Variable> = graph
+            .scopes
+            .iter()
+            .map(|_| {
+                let v = b.declare_var(I64);
+                let zero = b.ins().iconst(I64, 0);
+                b.def_var(v, zero);
+                v
+            })
+            .collect();
         let mut stubs = vec![None; graph.blocks.len()];
         for block in graph.blocks.iter().filter(|block| block.scope != 0) {
             let Some(node) = block.nodes.clone().last().map(|id| &graph.nodes[id]) else {
                 continue;
             };
             if let (Op::Send { .. } | Op::Small { .. }, Some(state)) = (node.op, &node.state)
-                && let Some(callee) = graph.scopes[block.scope].inline.and_then(|k| u.callee(k))
+                && let Some(callee) = graph.unit_of(u, block.scope)
             {
                 let next = state.ip + instruction_length(callee.bytes[state.ip]);
                 if let Some(after) = graph.block_at(block.scope, next) {
@@ -1123,11 +1143,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let inner = graph
             .scopes
             .iter()
-            .map(|s| {
-                s.inline
-                    .and_then(|k| u.callee(k))
-                    .and_then(|callee| depths(&callee))
-                    .unwrap_or_default()
+            .map(|s| match s.inline.and_then(|k| u.callee(k)) {
+                Some(callee) => depths(&callee).unwrap_or_default(),
+                // A closure's body: the method compiled's code.
+                None => depth.to_vec(),
             })
             .collect();
         Emitter {
@@ -1138,6 +1157,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
             blocks,
             posts,
             mains,
+            written,
             stubs,
             inner,
             values: vec![None; graph.nodes.len()],
@@ -1394,24 +1414,49 @@ impl<'a, 'u> Emitter<'a, 'u> {
         for (k, &s) in chain.iter().enumerate() {
             let serial = (*self.serials.get(s)?)?;
             let scope = &graph.scopes[s];
-            let code = u.inlines.get(scope.inline?)?.code;
-            let at = |field: i64| {
-                i32::try_from(i64::try_from(code).ok()?.checked_mul(TARGET_SIZE)? + field).ok()
-            };
-            let receiver = self.val(*state.slots.get(scope.bp)?)?;
+            let held = self.val(*state.slots.get(scope.bp)?)?;
             let callee = self.b.ins().iadd_imm_s(below, i64::from(fl.size));
             let next_ip = self.b.ins().iconst(I64, scope.next as i64);
             self.b.ins().store(f, next_ip, below, fl.ip);
-            let method = self.b.ins().load(I64, f, targets, at(TARGET_METHOD)?);
-            let literals = self.b.ins().load(I64, f, targets, at(TARGET_LITERALS)?);
-            let mixin = self.b.ins().load(I64, f, targets, at(TARGET_MIXIN)?);
+            // Only where the frame goes on changes while the scope runs.
+            let flag = *self.written.get(s)?;
+            let already = self.b.use_var(flag);
+            let (write, done) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(already, done, &[], write, &[]);
+            self.b.switch_to_block(write);
+            self.b.seal_block(write);
+            let (method, literals, mixin, receiver, closure, site_code) = match scope.inline {
+                Some(inline) => {
+                    let code = u.inlines.get(inline)?.code;
+                    let at = |field: i64| {
+                        i32::try_from(i64::try_from(code).ok()?.checked_mul(TARGET_SIZE)? + field)
+                            .ok()
+                    };
+                    (
+                        self.b.ins().load(I64, f, targets, at(TARGET_METHOD)?),
+                        self.b.ins().load(I64, f, targets, at(TARGET_LITERALS)?),
+                        self.b.ins().load(I64, f, targets, at(TARGET_MIXIN)?),
+                        held,
+                        zero,
+                        self.b
+                            .ins()
+                            .iconst(ir::types::I32, i64::try_from(code + 1).ok()?),
+                    )
+                }
+                // A closure's body: the frame compiled's method and
+                // receiver, and the closure.
+                None => (
+                    self.b.ins().load(I64, f, frame, fl.method),
+                    self.b.ins().load(I64, f, frame, fl.literals),
+                    self.b.ins().load(I64, f, frame, fl.mixin),
+                    self.b.ins().load(I64, f, frame, fl.receiver),
+                    held,
+                    self.b.ins().load(ir::types::I32, f, frame, fl.site_code),
+                ),
+            };
             let bp = self.b.ins().iadd_imm_s(lp, scope.bp as i64);
             let callee_lp = self.b.ins().iadd_imm_s(lp, scope.base as i64);
             let count = self.b.ins().iconst(I64, scope.args as i64);
-            let site_code = self
-                .b
-                .ins()
-                .iconst(ir::types::I32, i64::try_from(code + 1).ok()?);
             for (v, offset) in [
                 (serial, fl.serial),
                 (method, fl.method),
@@ -1419,7 +1464,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 (mixin, fl.mixin),
                 (receiver, fl.receiver),
                 (zero, fl.activation),
-                (zero, fl.closure),
+                (closure, fl.closure),
                 (zero32, fl.code),
                 (site_code, fl.site_code),
                 (bp, fl.bp),
@@ -1428,6 +1473,11 @@ impl<'a, 'u> Emitter<'a, 'u> {
             ] {
                 self.b.ins().store(f, v, callee, offset);
             }
+            let one = self.b.ins().iconst(I64, 1);
+            self.b.def_var(flag, one);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            self.b.seal_block(done);
             if k + 1 == chain.len() {
                 let ip = self.b.ins().iconst(I64, ip as i64);
                 self.b.ins().store(f, ip, callee, fl.ip);
@@ -1499,14 +1549,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let (u, graph) = (self.u, self.graph);
         let (f, fl) = (Self::flags(), u.frame);
         let block = &graph.blocks[self.send?.block];
-        let code = u.inlines.get(graph.scopes[scope].inline?)?.code;
-        let offset = i64::try_from(code).ok()?.checked_mul(TARGET_SIZE)? + TARGET_CODE;
-        let targets = self.reg(REGS_TARGETS);
-        let there = self
-            .b
-            .ins()
-            .load(I64, f, targets, i32::try_from(offset).ok()?);
-        self.guard(there, slow);
+        // A method's code must still be there; a closure's body is this
+        // code.
+        if graph.scopes[scope].closure.is_none() {
+            let there = self.target(scope, TARGET_CODE)?;
+            self.guard(there, slow);
+        }
         let frame = self.b.use_var(self.frame);
         let level = i64::try_from(graph.scopes[scope].level).ok()?;
         let callee = self.b.ins().iadd_imm_s(frame, level * i64::from(fl.size));
@@ -1518,6 +1566,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let after = self.b.ins().iadd_imm_s(serial, 1);
         self.b.ins().store(f, after, serials, 0);
         *self.serials.get_mut(scope)? = Some(serial);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.def_var(*self.written.get(scope)?, zero);
         let (on, args) = self.pass(block.edges.get(edge)?)?;
         self.b.ins().jump(on, &args);
         Some(())
@@ -1610,6 +1660,14 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     self.b.seal_block(fast);
                     let args = self.b.use_var(self.args);
                     self.b.ins().load(I64, Self::flags(), args, -(8 * p as i32))
+                }
+                Op::Copied { closure, index } => {
+                    let o = u.object;
+                    let closure = self.val(closure)?;
+                    let word = i32::try_from(o.closure_copied + index).ok()?;
+                    self.b
+                        .ins()
+                        .load(I64, Self::flags(), closure, o.slots + 8 * word)
                 }
                 Op::Indirect { vector, index } | Op::SetIndirect { vector, index, .. } => {
                     let state = node.state.as_ref()?;
@@ -2338,7 +2396,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
             d.checked_sub(n)?;
             let send = self.send?;
             let scope = self.graph.blocks[send.block].scope;
-            if scope == 0 {
+            // (A closure's body has the receiver of the frame compiled.)
+            if self.graph.scopes[scope].inline.is_none() {
                 self.frame_field(self.u.frame.receiver)
             } else {
                 self.operand(self.graph.scopes[scope].bp)?
@@ -3577,7 +3636,11 @@ impl<'a, 'u> Emitter<'a, 'u> {
         for (k, &s) in chain.iter().rev().enumerate() {
             let offset = i32::try_from(k).ok()? * -fl.size + fl.activation;
             let activation = self.b.ins().load(I64, f, top, offset);
-            let there = self.target(s, TARGET_CODE)?;
+            let there = if self.graph.scopes[s].closure.is_none() {
+                self.target(s, TARGET_CODE)?
+            } else {
+                self.b.ins().iconst(I64, 1)
+            };
             let none = self.b.ins().icmp_imm_u(IntCC::Equal, activation, 0);
             let zero = self.b.ins().iconst(I64, 0);
             let there = self.b.ins().select(none, there, zero);
@@ -4016,6 +4079,98 @@ mod tests {
         let mut regs = self::regs(&mut stack, &mut frame);
         assert_eq!((c.entry)(&mut regs, 0), 0);
         assert_eq!(FIRST.load(core::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// Runs, from the send on, a method that makes a closure holding
+    /// its local 0 and sends it `value`: the closure's body answers that
+    /// value plus one. The closure is on the stack, holding `held`.
+    /// Answers as [`inlined`] does.
+    #[allow(clippy::type_complexity)]
+    fn closed(held: u64) -> Option<(u64, [u64; 16], [u64; 24], u64, usize, u64)> {
+        let _one = one();
+        let mut jit = Jit::new()?;
+        let code = [
+            120,
+            op::PUSH_CLOSURE,
+            1 << 4,
+            4,
+            0,
+            // The body: the value held, 1, +, returned.
+            120,
+            162,
+            176,
+            op::RETURN_TOP,
+            // value, and the answer returned.
+            64,
+            op::RETURN_TOP,
+        ];
+        let mut value = site(Action::Value);
+        value[0].ip = 9;
+        let mut u = unit(&code, 1);
+        u.sites = &value;
+        (u.trap, u.step) = (leaving, leaving);
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        // The slot above the local holds the closure made at 1, and its
+        // body is inlined at the send.
+        let send = g.block_at(0, 9).expect("a block");
+        assert_eq!(g.blocks[send].known, [None, Some(1)]);
+        assert_eq!(g.scopes.len(), 2, "the body is inlined");
+        assert_eq!(g.scopes[1].closure, Some((5, 9, 1)));
+        assert_eq!((g.scopes[1].bp, g.scopes[1].base), (1, 2));
+        let c = jit.compile(&u).expect("compiles");
+        // A closure of lineage 5: its header, its size, the activation
+        // that made it, where its body starts, its arity, what it holds.
+        let closure = [5u64 << 40, 4, 0, 0, 0, held];
+        let mut stack = [0u64; 16];
+        let mut frames = [0u64; 24];
+        (frames[0], frames[5], frames[7]) = (333, 2, 9001);
+        stack[3] = closure.as_ptr() as u64 + 1;
+        let mut serial = 40u64;
+        let mut regs = regs(&mut stack, &mut frames);
+        regs.frames_limit = usize::MAX as *mut u8;
+        regs.serial = &raw mut serial;
+        LEFT.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+        let status = (c.entry)(&mut regs, 9);
+        let left = LEFT.load(core::sync::atomic::Ordering::Relaxed);
+        let top = (regs.frame as usize).wrapping_sub(frames.as_ptr() as usize);
+        Some((status, stack, frames, serial, top, left))
+    }
+
+    #[test]
+    fn a_closure_s_body_is_inlined_where_the_closure_is_called() {
+        let Some((status, stack, frames, serial, top, left)) = closed(40 << 1) else {
+            return;
+        };
+        assert_eq!(status, RETURNED);
+        assert_eq!(stack[0], 41 << 1);
+        // No frame was pushed, but its serial number was taken; nothing
+        // was written to the stack; the code did not leave.
+        assert_eq!(serial, 41);
+        assert!(frames[12..].iter().all(|&w| w == 0));
+        assert_eq!(stack[4..], [0; 12]);
+        assert_eq!(left, u64::MAX);
+        assert_eq!(top as isize, -96);
+    }
+
+    #[test]
+    fn leaving_an_inlined_closure_s_body_pushes_a_closure_s_frame() {
+        // What the closure holds is no SmallInteger: the send of `+` is
+        // the helper's, in the frame of the closure's body.
+        let Some((status, stack, frames, serial, top, left)) = closed(103) else {
+            return;
+        };
+        assert_eq!(status, 0);
+        assert_eq!(left, 7 << 8 | 3);
+        assert_eq!((serial, top), (41, 96));
+        // The caller is at the instruction after its send.
+        assert_eq!(frames[11], 10);
+        let body = &frames[12..24];
+        // The frame compiled's receiver and method, and the closure; the
+        // answer goes where the closure is, and the locals follow.
+        assert_eq!((body[0], body[7], body[9]), (333, 9001, stack[3]));
+        assert_eq!((body[6], body[3], body[5], body[11]), (40, 3, 4, 7));
+        // The stack: the value held is the first local, then the operands.
+        assert_eq!(stack[4..7], [103, 103, 1 << 1]);
     }
 
     /// One at a time: the tests that note what the helpers were called

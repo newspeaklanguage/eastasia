@@ -199,8 +199,10 @@ fn jit_report(vm: &Vm) {
                 eprintln!("eastasia: discarded for {name}: {times} times, {codes} methods' code");
             }
         }
-        if let Some((inlined, traps)) = vm.jit_inlining() {
-            eprintln!("eastasia: {inlined} methods inlined, which left {traps} times");
+        if let Some((inlined, bodies, traps)) = vm.jit_inlining() {
+            eprintln!(
+                "eastasia: {inlined} methods and {bodies} closures inlined, which left {traps} times"
+            );
         }
         for (what, n) in vm.jit_profile().into_iter().take(40) {
             eprintln!("eastasia: {n:>12}  {what}");

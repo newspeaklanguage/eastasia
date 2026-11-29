@@ -1952,10 +1952,13 @@ impl Vm {
         })
     }
 
-    /// Inlining, for a report: methods inlined (each time one is), and
-    /// how often one left to the interpreter.
-    pub fn jit_inlining(&self) -> Option<(usize, u64)> {
-        self.jit.as_ref().map(|j| (j.inlined, self.jit_traps))
+    /// Inlining, for a report: methods inlined (each time one is),
+    /// closures' bodies inlined, and how often inlined code left to the
+    /// interpreter.
+    pub fn jit_inlining(&self) -> Option<(usize, usize, u64)> {
+        self.jit
+            .as_ref()
+            .map(|j| (j.inlined, j.bodies, self.jit_traps))
     }
 
     /// Discards every compiled method (the program changed). Their code
