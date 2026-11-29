@@ -716,10 +716,11 @@ pub struct Unit<'a> {
     pub index: usize,
     /// The methods that may be inlined.
     pub inlines: &'a [Inline<'a>],
-    /// What an inlined method calls to leave, once its frame is pushed:
-    /// `(regs, ip, depth, the index of this unit's code)`. As the helper
-    /// with nowhere to go on, and the runtime counts it against the
-    /// unit's code.
+    /// What an inlined method calls for the helper, once its frame is
+    /// pushed: `(regs, ip, depth, the index of this unit's code)`. As the
+    /// helper, and the runtime counts it against the unit's code. Above
+    /// the index's 32 bits: 0 if the code does not go on, else one more
+    /// than the instruction it goes on at if the helper lets it.
     pub trap: Step,
     /// The helper.
     pub step: Step,
@@ -1140,6 +1141,13 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 }
             }
         }
+        for block in graph.blocks.iter().filter(|block| block.scope != 0) {
+            if let End::Closure { next, .. } = &block.end
+                && let Some(after) = graph.block_at(block.scope, *next)
+            {
+                stubs[after].get_or_insert_with(|| b.create_block());
+            }
+        }
         let inner = graph
             .scopes
             .iter()
@@ -1425,8 +1433,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.b.ins().brif(already, done, &[], write, &[]);
             self.b.switch_to_block(write);
             self.b.seal_block(write);
-            let (method, literals, mixin, receiver, closure, site_code) = match scope.inline {
-                Some(inline) => {
+            // A method's frame; or a closure's, whose method and receiver
+            // are its home's: an inlined method's, or the frame compiled's.
+            let home = &graph.scopes[scope.home];
+            let closure = if scope.closure.is_none() { zero } else { held };
+            let (method, literals, mixin, receiver, site_code) = match home.inline {
+                Some(inline) if scope.home != 0 => {
                     let code = u.inlines.get(inline)?.code;
                     let at = |field: i64| {
                         i32::try_from(i64::try_from(code).ok()?.checked_mul(TARGET_SIZE)? + field)
@@ -1436,21 +1448,17 @@ impl<'a, 'u> Emitter<'a, 'u> {
                         self.b.ins().load(I64, f, targets, at(TARGET_METHOD)?),
                         self.b.ins().load(I64, f, targets, at(TARGET_LITERALS)?),
                         self.b.ins().load(I64, f, targets, at(TARGET_MIXIN)?),
-                        held,
-                        zero,
+                        self.val(*state.slots.get(home.bp)?)?,
                         self.b
                             .ins()
                             .iconst(ir::types::I32, i64::try_from(code + 1).ok()?),
                     )
                 }
-                // A closure's body: the frame compiled's method and
-                // receiver, and the closure.
-                None => (
+                _ => (
                     self.b.ins().load(I64, f, frame, fl.method),
                     self.b.ins().load(I64, f, frame, fl.literals),
                     self.b.ins().load(I64, f, frame, fl.mixin),
                     self.b.ins().load(I64, f, frame, fl.receiver),
-                    held,
                     self.b.ins().load(ir::types::I32, f, frame, fl.site_code),
                 ),
             };
@@ -1494,7 +1502,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// would have pushed it at the send. With a `next`, the helper runs
     /// the instruction there and the code goes on, the frame taken off
     /// again; with none, the code leaves to the interpreter, which runs
-    /// the instruction (an uncommon trap, and counted).
+    /// the instruction (an uncommon trap). Both are counted.
     fn trap(&mut self, block: &Block, state: &State, next: Option<usize>) -> Option<()> {
         if block.scope == 0 {
             return self.step(state.ip, state.slots.len(), next);
@@ -1513,8 +1521,13 @@ impl<'a, 'u> Emitter<'a, 'u> {
             // The helper runs the instruction in the method's frame, and
             // the code goes on if the helper lets it.
             Some(next) => {
-                let helper = self.b.ins().iconst(I64, u.step as usize as i64);
-                let expected = self.b.ins().iconst(I64, next as i64);
+                // Counted against this code: what the inlined method's
+                // site has learned since, this code does not know until
+                // it is compiled again. The runtime is told which code,
+                // and where to go on (and one, above the code's index).
+                let both = (next as i64 + 1) << 32 | i64::try_from(u.index).ok()?;
+                let helper = self.b.ins().iconst(I64, u.trap as usize as i64);
+                let expected = self.b.ins().iconst(I64, both);
                 let call = self.b.ins().call_indirect(
                     self.step_signature,
                     helper,
@@ -1740,8 +1753,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.values[id] = Some(v);
         }
         match &block.end {
-            End::Jump(_) => {
+            End::Jump(to) => {
                 let (on, args) = self.pass(block.edges.first()?)?;
+                // A return from an inlined method or body.
+                if graph.blocks[*to].scope != block.scope {
+                    self.retire(block.scope)?;
+                }
                 self.b.ins().jump(on, &args);
             }
             // A send ends its block itself.
@@ -1783,29 +1800,48 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 };
                 self.ret(result);
             }
+            End::Closure { state, next } => {
+                let scope = &graph.scopes[block.scope];
+                let Some((copied, 1, Flow::Closure { .. })) = effect(&u, state.ip) else {
+                    return None;
+                };
+                let arity = (u.bytes[state.ip + 1] & 15) as usize;
+                self.flush(block, state)?;
+                // The method's frame, written but not pushed, is the
+                // frame the closure is made in.
+                let callee = self.record(block.scope, state, state.ip)?;
+                let base = self.b.use_var(self.base);
+                let locals = self.b.ins().iadd_imm_s(base, 8 * scope.base as i64);
+                self.b.def_var(self.frame, callee);
+                self.b.def_var(self.base, locals);
+                let d = state.slots.len().checked_sub(scope.base)?;
+                self.max_depth = self.max_depth.max(state.slots.len() + 1);
+                self.closure(block.scope, state.ip, d, copied, arity, *next)?;
+            }
             End::Home { answer, state } => {
                 let (f, o, fl) = (Self::flags(), u.object, u.frame);
-                let result = match answer {
-                    Answer::Nil => self.reg(REGS_NIL),
-                    Answer::False => self.reg(REGS_FALSE),
-                    Answer::True => self.reg(REGS_TRUE),
-                    Answer::Receiver => self.frame_field(fl.receiver),
-                    Answer::Value(v) => self.val(*v)?,
-                };
                 let slow = self.b.create_block();
-                // The frame is the home if it is a method's: the closure
-                // was made by it.
                 let zero = self.b.ins().iconst(I64, 0);
-                let own = self.frame_field(fl.closure);
-                let home = self.b.ins().icmp(IntCC::Equal, own, zero);
-                self.guard(home, slow);
+                let chain = graph.chain(block.scope);
+                let home = graph.scopes[block.scope].home;
+                // Where the home is in the chain: the frames from there on
+                // are returned from; none for the frame compiled.
+                let from = chain.iter().position(|&s| s == home);
+                if home == 0 {
+                    // The frame is the home if it is a method's: the
+                    // closure was made by it.
+                    let own = self.frame_field(fl.closure);
+                    let is = self.b.ins().icmp(IntCC::Equal, own, zero);
+                    self.guard(is, slow);
+                }
                 // The frames there would be between: none of a method a
                 // return may not pass.
                 let stops = [REGS_ENSURE, REGS_SIMULATION_ROOT, REGS_CALLBACK_DISPATCH];
-                let chain = graph.chain(block.scope);
-                for &s in &chain[..chain.len().checked_sub(1)?] {
-                    let method = if graph.scopes[s].inline.is_some() {
-                        let method = self.target(s, TARGET_METHOD)?;
+                let between = from.map_or(0, |k| k + 1)..chain.len().checked_sub(1)?;
+                for &s in chain.get(between)? {
+                    let of = graph.scopes[s].home;
+                    let method = if of != 0 {
+                        let method = self.target(of, TARGET_METHOD)?;
                         self.guard(method, slow);
                         method
                     } else {
@@ -1821,7 +1857,26 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     let plain = self.b.ins().icmp(IntCC::Equal, marked, zero);
                     self.guard(plain, slow);
                 }
-                self.ret(result);
+                for &s in chain.get(from.unwrap_or(0)..)?.iter().rev() {
+                    self.retire(s)?;
+                }
+                match block.edges.first() {
+                    // On in the caller of the inlined home.
+                    Some(edge) => {
+                        let (on, args) = self.pass(edge)?;
+                        self.b.ins().jump(on, &args);
+                    }
+                    None => {
+                        let result = match answer {
+                            Answer::Nil => self.reg(REGS_NIL),
+                            Answer::False => self.reg(REGS_FALSE),
+                            Answer::True => self.reg(REGS_TRUE),
+                            Answer::Receiver => self.frame_field(fl.receiver),
+                            Answer::Value(v) => self.val(*v)?,
+                        };
+                        self.ret(result);
+                    }
+                }
                 self.b.switch_to_block(slow);
                 self.b.seal_block(slow);
                 self.b.set_cold_block(slow);
@@ -2105,82 +2160,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let Flow::Closure { copied, after } = flow else {
                     return None;
                 };
-                let (f, o, fl) = (Self::flags(), u.object, u.frame);
-                if copied > d || after > bytes.len() {
+                if after > bytes.len() {
                     return None;
                 }
-                let word = |k: usize| o.slots + 8 * k as i32;
-                let slow = self.b.create_block();
-                let activation_header = self.reg(REGS_ACTIVATION_HEADER);
-                self.guard(activation_header, slow);
-                let closure_header = self.reg(REGS_CLOSURE_HEADER);
-                self.guard(closure_header, slow);
-                let closure_words = 2 + o.closure_copied + copied;
-                let most = 8 * (2 + o.activation_words + closure_words) as i64;
-                let most = self.b.ins().iconst(I64, most);
-                self.reserve(most, 2, slow);
-                let frame = self.b.use_var(self.frame);
-                let have = self.b.ins().load(I64, f, frame, fl.activation);
-                let (make, made) = (self.b.create_block(), self.b.create_block());
-                self.b.append_block_param(made, I64);
-                self.b.ins().brif(have, made, &[have.into()], make, &[]);
-                self.b.switch_to_block(make);
-                self.b.seal_block(make);
-                let bytes_a = self
-                    .b
-                    .ins()
-                    .iconst(I64, 8 * (2 + o.activation_words) as i64);
-                let a = self.take(bytes_a);
-                self.b.ins().store(f, activation_header, a, o.header);
-                let size = self.b.ins().iconst(I64, o.activation_words as i64);
-                self.b.ins().store(f, size, a, o.size);
-                let serial = self.b.ins().load(I64, f, frame, fl.serial);
-                let serial = self.b.ins().ishl_imm_u(serial, 1);
-                let method = self.b.ins().load(I64, f, frame, fl.method);
-                let receiver = self.b.ins().load(I64, f, frame, fl.receiver);
-                let closure = self.b.ins().load(I64, f, frame, fl.closure);
-                let nil = self.reg(REGS_NIL);
-                let closure = self.b.ins().select(closure, closure, nil);
-                let zero = self.b.ins().iconst(I64, 0);
-                for k in 0..o.activation_words {
-                    let v = if k == o.activation_frame {
-                        serial
-                    } else if k == o.activation_method {
-                        method
-                    } else if k == o.activation_receiver {
-                        receiver
-                    } else if k == o.activation_closure {
-                        closure
-                    } else {
-                        zero
-                    };
-                    self.b.ins().store(f, v, a, word(k));
-                }
-                self.b.ins().store(f, a, frame, fl.activation);
-                self.b.ins().jump(made, &[a.into()]);
-                self.b.switch_to_block(made);
-                self.b.seal_block(made);
-                let defining = self.b.block_params(made)[0];
-                let bytes_c = self.b.ins().iconst(I64, 8 * closure_words as i64);
-                let c = self.take(bytes_c);
-                self.b.ins().store(f, closure_header, c, o.header);
-                let size = self.b.ins().iconst(I64, (o.closure_copied + copied) as i64);
-                self.b.ins().store(f, size, c, o.size);
-                self.b.ins().store(f, defining, c, word(o.closure_defining));
-                let start = self.b.ins().iconst(I64, (next as i64) << 1);
-                self.b.ins().store(f, start, c, word(o.closure_initial_ip));
-                let count = self.b.ins().iconst(I64, ((b1 & 15) as i64) << 1);
-                self.b.ins().store(f, count, c, word(o.closure_num_args));
-                for k in 0..copied {
-                    let v = self.load_slot(d - copied + k);
-                    self.b.ins().store(f, v, c, word(o.closure_copied + k));
-                }
-                self.store_slot(d - copied, c);
-                self.next(after)?;
-                self.b.switch_to_block(slow);
-                self.b.seal_block(slow);
-                self.b.set_cold_block(slow);
-                self.step(ip, d, Some(after))?;
+                self.closure(0, ip, d, copied, b1 & 15, after)?;
             }
             // A non-local return, in a closure's frame whose home method's
             // frame is alive below with nothing in between that must see
@@ -2352,6 +2335,131 @@ impl<'a, 'u> Emitter<'a, 'u> {
         Some(())
     }
 
+    /// Makes a closure in line: the instruction at `ip` of the method of
+    /// `scope`, whose frame the variables name and whose stack holds its
+    /// `d` slots. The closure holds the top `copied` of them, takes
+    /// `arity` arguments, and its body ends before `after`, where the
+    /// code goes on from the stack. The frame's activation makes the
+    /// closure, and is made first if the frame has none. With no room in
+    /// the nursery, the helper's.
+    ///
+    /// For an inlined scope the frame is the one [`Emitter::record`]
+    /// wrote, not yet pushed: it is pushed only for the helper.
+    fn closure(
+        &mut self,
+        scope: usize,
+        ip: usize,
+        d: usize,
+        copied: usize,
+        arity: usize,
+        after: usize,
+    ) -> Option<()> {
+        let u = self.u;
+        let next = ip + 4;
+        let (f, o, fl) = (Self::flags(), u.object, u.frame);
+        if copied > d {
+            return None;
+        }
+        let word = |k: usize| o.slots + 8 * k as i32;
+        let slow = self.b.create_block();
+        let activation_header = self.reg(REGS_ACTIVATION_HEADER);
+        self.guard(activation_header, slow);
+        let closure_header = self.reg(REGS_CLOSURE_HEADER);
+        self.guard(closure_header, slow);
+        let closure_words = 2 + o.closure_copied + copied;
+        let most = 8 * (2 + o.activation_words + closure_words) as i64;
+        let most = self.b.ins().iconst(I64, most);
+        self.reserve(most, 2, slow);
+        let frame = self.b.use_var(self.frame);
+        let have = self.b.ins().load(I64, f, frame, fl.activation);
+        let (make, made) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(made, I64);
+        self.b.ins().brif(have, made, &[have.into()], make, &[]);
+        self.b.switch_to_block(make);
+        self.b.seal_block(make);
+        let bytes_a = self
+            .b
+            .ins()
+            .iconst(I64, 8 * (2 + o.activation_words) as i64);
+        let a = self.take(bytes_a);
+        self.b.ins().store(f, activation_header, a, o.header);
+        let size = self.b.ins().iconst(I64, o.activation_words as i64);
+        self.b.ins().store(f, size, a, o.size);
+        let serial = self.b.ins().load(I64, f, frame, fl.serial);
+        let serial = self.b.ins().ishl_imm_u(serial, 1);
+        let method = self.b.ins().load(I64, f, frame, fl.method);
+        let receiver = self.b.ins().load(I64, f, frame, fl.receiver);
+        let closure = self.b.ins().load(I64, f, frame, fl.closure);
+        let nil = self.reg(REGS_NIL);
+        let closure = self.b.ins().select(closure, closure, nil);
+        let zero = self.b.ins().iconst(I64, 0);
+        for k in 0..o.activation_words {
+            let v = if k == o.activation_frame {
+                serial
+            } else if k == o.activation_method {
+                method
+            } else if k == o.activation_receiver {
+                receiver
+            } else if k == o.activation_closure {
+                closure
+            } else {
+                zero
+            };
+            self.b.ins().store(f, v, a, word(k));
+        }
+        self.b.ins().store(f, a, frame, fl.activation);
+        self.b.ins().jump(made, &[a.into()]);
+        self.b.switch_to_block(made);
+        self.b.seal_block(made);
+        let defining = self.b.block_params(made)[0];
+        let bytes_c = self.b.ins().iconst(I64, 8 * closure_words as i64);
+        let c = self.take(bytes_c);
+        self.b.ins().store(f, closure_header, c, o.header);
+        let size = self.b.ins().iconst(I64, (o.closure_copied + copied) as i64);
+        self.b.ins().store(f, size, c, o.size);
+        self.b.ins().store(f, defining, c, word(o.closure_defining));
+        let start = self.b.ins().iconst(I64, (next as i64) << 1);
+        self.b.ins().store(f, start, c, word(o.closure_initial_ip));
+        let count = self.b.ins().iconst(I64, (arity as i64) << 1);
+        self.b.ins().store(f, count, c, word(o.closure_num_args));
+        for k in 0..copied {
+            let v = self.load_slot(d - copied + k);
+            self.b.ins().store(f, v, c, word(o.closure_copied + k));
+        }
+        self.store_slot(d - copied, c);
+        if scope == 0 {
+            self.next(after)?;
+        } else {
+            // The frame compiled is still the top one.
+            self.reload();
+            let on = self.graph.block_at(scope, after)?;
+            let stub = (*self.stubs.get(on)?)?;
+            self.b.ins().jump(stub, &[]);
+        }
+        self.b.switch_to_block(slow);
+        self.b.seal_block(slow);
+        self.b.set_cold_block(slow);
+        if scope == 0 {
+            return self.step(ip, d, Some(after));
+        }
+        self.b.ins().store(f, frame, self.regs, REGS_FRAME);
+        let helper = self.b.ins().iconst(I64, u.step as usize as i64);
+        let at = self.b.ins().iconst(I64, ip as i64);
+        let depth = self.b.ins().iconst(I64, d as i64);
+        let expected = self.b.ins().iconst(I64, after as i64);
+        let call = self.b.ins().call_indirect(
+            self.step_signature,
+            helper,
+            &[self.regs, at, depth, expected],
+        );
+        let status = self.b.inst_results(call)[0];
+        let on = self.b.create_block();
+        self.b.ins().brif(status, self.leave, &[], on, &[]);
+        self.b.switch_to_block(on);
+        self.b.seal_block(on);
+        self.back(scope, after)
+    }
+
     /// Goes on if compiled code may allocate `objects` objects of `bytes`
     /// bytes in all here; else to `slow`. Nothing is changed.
     fn reserve(&mut self, bytes: ir::Value, objects: i64, slow: ir::Block) {
@@ -2442,10 +2550,11 @@ impl<'a, 'u> Emitter<'a, 'u> {
             let send = self.send?;
             let scope = self.graph.blocks[send.block].scope;
             // (A closure's body has the receiver of the frame compiled.)
-            if self.graph.scopes[scope].inline.is_none() {
+            let home = self.graph.scopes[scope].home;
+            if home == 0 {
                 self.frame_field(self.u.frame.receiver)
             } else {
-                self.operand(self.graph.scopes[scope].bp)?
+                self.operand(self.graph.scopes[home].bp)?
             }
         };
         let slow = self.b.create_block();
@@ -3314,7 +3423,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.switch_to_block(other);
         self.b.seal_block(other);
         self.b.set_cold_block(other);
-        self.unwound(status, frame, on);
+        self.unwound(status, frame, on)?;
         self.resume(own, next, on)?;
         self.b.switch_to_block(on);
         self.b.seal_block(on);
@@ -3325,9 +3434,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// After code called in line answered `status`: if that is a non-local
     /// return in line ([`UNWOUND`]), goes to `on` if it came down to this
     /// frame (`frame`, so that the frame is on top again with the result
-    /// pushed, as after an ordinary return), and else passes it on to this
-    /// code's caller, this frame being gone.
-    fn unwound(&mut self, status: ir::Value, frame: ir::Value, on: ir::Block) {
+    /// pushed, as after an ordinary return); goes on in this code if it
+    /// came down to a frame this code pushed for an inlined scope; and
+    /// else passes it on to this code's caller, this frame being gone.
+    fn unwound(&mut self, status: ir::Value, frame: ir::Value, on: ir::Block) -> Option<()> {
         let is = self
             .b
             .ins()
@@ -3345,10 +3455,44 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.ins().brif(here, on, &[], pass, &[]);
         self.b.switch_to_block(pass);
         self.b.seal_block(pass);
+        // The call was made from an inlined scope, whose frame and those
+        // of the scopes it is inlined in were pushed for it: the return
+        // may have come down to one of those. The scope above it has
+        // returned then, and the code goes on after that scope's send,
+        // from the stack, the frames left taken off again.
+        let (graph, fl) = (self.graph, self.u.frame);
+        let chain = graph.chain(graph.blocks[self.send?.block].scope);
+        let levels = i64::try_from(chain.len()).ok()?;
+        let outer = self.b.ins().iadd_imm_s(frame, -levels * i64::from(fl.size));
+        for (k, &returned) in chain.iter().enumerate() {
+            let scope = &graph.scopes[returned];
+            let at = self
+                .b
+                .ins()
+                .iadd_imm_s(outer, i64::try_from(k).ok()? * i64::from(fl.size));
+            let landed = self.b.ins().icmp(IntCC::Equal, top, at);
+            let (land, miss) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(landed, land, &[], miss, &[]);
+            self.b.switch_to_block(land);
+            self.b.seal_block(land);
+            self.b
+                .ins()
+                .store(Self::flags(), outer, self.regs, REGS_FRAME);
+            self.reload();
+            let to = if scope.parent == 0 {
+                self.block(scope.next)?
+            } else {
+                (*self.stubs.get(graph.block_at(scope.parent, scope.next)?)?)?
+            };
+            self.b.ins().jump(to, &[]);
+            self.b.switch_to_block(miss);
+            self.b.seal_block(miss);
+        }
         let unwound = self.b.ins().iconst(I64, UNWOUND as i64);
         self.b.ins().return_(&[unwound]);
         self.b.switch_to_block(other);
         self.b.seal_block(other);
+        Some(())
     }
 
     /// After code called in line left: asks the runtime whether this
@@ -3574,7 +3718,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.ins().jump(slow, &[]);
         self.b.switch_to_block(left);
         self.b.seal_block(left);
-        self.unwound(status, frame, on);
+        self.unwound(status, frame, on)?;
         self.resume(own, next, on)?;
         self.b.switch_to_block(on);
         self.b.seal_block(on);
@@ -3610,6 +3754,52 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.seal_block(head);
         self.b.switch_to_block(done);
         self.b.seal_block(done);
+    }
+
+    /// Whether the code of scope `index` makes a closure: its frame then
+    /// has an activation of the code's own making.
+    fn makes(&self, index: usize) -> bool {
+        self.graph
+            .blocks
+            .iter()
+            .any(|b| b.scope == index && matches!(b.end, End::Closure { .. }))
+    }
+
+    /// The inlined scope `index` returns: if its frame was written and
+    /// has an activation (it made a closure, or something took hold of
+    /// it while it was pushed), the activation is told the frame is gone.
+    fn retire(&mut self, index: usize) -> Option<()> {
+        if !self.makes(index) {
+            return Some(());
+        }
+        let (f, o, fl) = (Self::flags(), self.u.object, self.u.frame);
+        let flag = self.b.use_var(*self.written.get(index)?);
+        let (check, gone, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.ins().brif(flag, check, &[], done, &[]);
+        self.b.switch_to_block(check);
+        self.b.seal_block(check);
+        let level = i32::try_from(self.graph.scopes.get(index)?.level).ok()?;
+        let frame = self.b.use_var(self.frame);
+        let activation = self
+            .b
+            .ins()
+            .load(I64, f, frame, level * fl.size + fl.activation);
+        self.b.ins().brif(activation, gone, &[], done, &[]);
+        self.b.switch_to_block(gone);
+        self.b.seal_block(gone);
+        self.b.set_cold_block(gone);
+        // SmallInteger -1.
+        let minus = self.b.ins().iconst(I64, -2);
+        let at = o.slots + 8 * o.activation_frame as i32;
+        self.b.ins().store(f, minus, activation, at);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.b.seal_block(done);
+        Some(())
     }
 
     /// The send being generated calls: `call` generates the call, given
@@ -3664,9 +3854,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// After a send in the method of scope `index` called and the call
     /// returned: the frame that called is on top, with the answer pushed. The code goes
     /// on at `next` from what the stack holds. In an inlined method, the
-    /// method's frame is taken off first; if something has taken hold of
-    /// that frame meanwhile, or the method's code is gone, the frame
-    /// stays and the interpreter goes on in it.
+    /// method's frame is taken off first (and those of the methods it is
+    /// inlined in); if the code of one of them is gone, the frames stay
+    /// and the interpreter goes on. A frame that has an activation by now
+    /// is taken off all the same: nothing looks for it until it is pushed
+    /// again, and the activation is told when the scope returns
+    /// ([`Emitter::retire`]).
     fn back(&mut self, index: usize, next: usize) -> Option<()> {
         if index == 0 {
             self.reload();
@@ -3679,17 +3872,18 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let levels = i64::try_from(chain.len()).ok()?;
         let mut plain = self.b.ins().iconst(I64, 1);
         for (k, &s) in chain.iter().rev().enumerate() {
-            let offset = i32::try_from(k).ok()? * -fl.size + fl.activation;
-            let activation = self.b.ins().load(I64, f, top, offset);
-            let there = if self.graph.scopes[s].closure.is_none() {
-                self.target(s, TARGET_CODE)?
-            } else {
-                self.b.ins().iconst(I64, 1)
-            };
-            let none = self.b.ins().icmp_imm_u(IntCC::Equal, activation, 0);
             let zero = self.b.ins().iconst(I64, 0);
-            let there = self.b.ins().select(none, there, zero);
-            plain = self.b.ins().select(there, plain, zero);
+            if self.graph.scopes[s].closure.is_none() {
+                let there = self.target(s, TARGET_CODE)?;
+                plain = self.b.ins().select(there, plain, zero);
+            }
+            // An activation not of this code's making: something took
+            // hold of the frame.
+            if !self.makes(s) {
+                let offset = i32::try_from(k).ok()? * -fl.size + fl.activation;
+                let activation = self.b.ins().load(I64, f, top, offset);
+                plain = self.b.ins().select(activation, zero, plain);
+            }
         }
         let (pop, stay) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(plain, pop, &[], stay, &[]);
@@ -4158,7 +4352,7 @@ mod tests {
         // The slot above the local holds the closure made at 1, and its
         // body is inlined at the send.
         let send = g.block_at(0, 9).expect("a block");
-        assert_eq!(g.blocks[send].known, [None, Some(1)]);
+        assert_eq!(g.blocks[send].known, [None, Some((0, 1))]);
         assert_eq!(g.scopes.len(), 2, "the body is inlined");
         assert_eq!(g.scopes[1].closure, Some((5, 9, 1)));
         assert_eq!((g.scopes[1].bp, g.scopes[1].base), (1, 2));
@@ -4247,6 +4441,49 @@ mod tests {
         // A closure's frame is not: the interpreter's, in the body's
         // frame, at the return with its one operand.
         assert_eq!(run(7), (0, 0, 96, 5 << 8 | 1));
+    }
+
+    #[test]
+    fn a_closure_made_by_an_inlined_method_has_that_method_as_its_home() {
+        // foo (code 7) makes a closure whose body returns 2 non-locally,
+        // and sends it `value`; it is inlined in `local 0 foo`.
+        let foo = [op::PUSH_CLOSURE, 0, 2, 0, 163, 175, 64, op::RETURN_TOP];
+        let mut value = site(Action::Value);
+        value[0].ip = 6;
+        let inlines = [Inline {
+            code: 7,
+            args: 0,
+            bytes: &foo,
+            local_count: 0,
+            literal_count: 0,
+            sites: &value,
+        }];
+        let code = [120, 64, op::RETURN_TOP];
+        let calls_foo = site(Action::Call { code: 7, locals: 0 });
+        let mut u = unit(&code, 1);
+        u.sites = &calls_foo;
+        u.inlines = &inlines;
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        // foo, and in it the closure's body, whose code is foo's.
+        assert_eq!(g.scopes.len(), 3);
+        assert_eq!((g.scopes[1].home, g.scopes[1].closure), (1, None));
+        assert_eq!((g.scopes[2].home, g.scopes[2].parent), (1, 1));
+        assert_eq!(g.scopes[2].closure, Some((4, 6, 0)));
+        assert_eq!(g.scopes[2].inline, g.scopes[1].inline);
+        // foo makes the closure in line, and the slot is known to hold it.
+        let makes = &g.blocks[g.block_at(1, 0).expect("a block")];
+        assert!(matches!(makes.end, End::Closure { next: 6, .. }));
+        let send = &g.blocks[g.block_at(1, 6).expect("a block")];
+        assert_eq!(send.known.last(), Some(&Some((1, 0))));
+        // The body's non-local return is a return from foo: on in the
+        // method compiled, after its send of foo.
+        let body = &g.blocks[g.block_at(2, 4).expect("a block")];
+        assert!(matches!(body.end, End::Home { .. }));
+        assert_eq!(body.edges.len(), 1);
+        assert_eq!(Some(body.edges[0].to), g.block_at(0, 2));
+        // And it all compiles.
+        let Some(mut jit) = Jit::new() else { return };
+        jit.compile(&u).expect("compiles");
     }
 
     #[test]

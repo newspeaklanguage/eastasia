@@ -1280,6 +1280,8 @@ pub(crate) struct CodeEntry {
     /// is so once that has happened too often.
     pub(crate) traps: u32,
     pub(crate) flat: bool,
+    /// How often the code has been compiled again because of that.
+    pub(crate) retries: u8,
     pub(crate) feedback: Option<alloc::boxed::Box<crate::feedback::Feedback>>,
     /// No method has this entry.
     free: bool,
@@ -1297,6 +1299,7 @@ impl CodeEntry {
             misses: 0,
             recompiles: 0,
             traps: 0,
+            retries: 0,
             flat: false,
             feedback: None,
             free: false,

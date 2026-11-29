@@ -201,7 +201,7 @@ fn jit_report(vm: &Vm) {
         }
         if let Some((inlined, bodies, traps)) = vm.jit_inlining() {
             eprintln!(
-                "eastasia: {inlined} methods and {bodies} closures inlined, which left {traps} times"
+                "eastasia: {inlined} methods and {bodies} closures inlined, which went to the interpreter {traps} times"
             );
         }
         for (what, n) in vm.jit_profile().into_iter().take(40) {

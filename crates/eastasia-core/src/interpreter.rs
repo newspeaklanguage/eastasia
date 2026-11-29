@@ -69,7 +69,13 @@ extern "C" fn jit_step(regs: *mut crate::jit::Regs, ip: u64, depth: u64, expecte
 extern "C" fn jit_trap(regs: *mut crate::jit::Regs, ip: u64, depth: u64, index: u64) -> u64 {
     // SAFETY: as in `jit_step`.
     let vm = unsafe { &mut *(*regs).vm.cast::<Vm>() };
-    vm.jit_trap(ip as usize, depth as usize, index as usize)
+    let expected = (index >> 32).checked_sub(1).unwrap_or(u64::MAX);
+    vm.jit_trap(
+        ip as usize,
+        depth as usize,
+        (index & 0xffff_ffff) as usize,
+        expected,
+    )
 }
 
 /// [`crate::jit::Learn`].
@@ -1984,7 +1990,7 @@ impl Vm {
         for entry in &mut self.heap.codes {
             entry.jit = 0;
             (entry.stale, entry.misses, entry.recompiles) = (false, 0, 0);
-            (entry.traps, entry.flat) = (0, false);
+            (entry.traps, entry.flat, entry.retries) = (0, false, 0);
         }
     }
 
@@ -2792,18 +2798,25 @@ impl Vm {
         )
     }
 
-    /// A method inlined in the code `index` leaves to the interpreter at
+    /// A method inlined in the code `index` goes to the interpreter at
     /// its instruction `ip`, its frame pushed by the compiled code: the
-    /// helper runs the instruction and the code does not go on. Counted:
-    /// code that does this too often is discarded, and compiled the next
-    /// time with nothing inlined.
-    fn jit_trap(&mut self, ip: usize, depth: usize, index: usize) -> u64 {
-        const TOO_OFTEN: u32 = 100;
+    /// helper runs the instruction, and the code goes on only if the
+    /// frame is then at `expected`. Counted: what the inlined method's
+    /// sites learn does not reach the code it is inlined in, so code that
+    /// does this often is discarded and compiled again, with what has
+    /// been learned since; after a few times, with nothing inlined.
+    fn jit_trap(&mut self, ip: usize, depth: usize, index: usize, expected: u64) -> u64 {
+        const TOO_OFTEN: u32 = 1000;
+        const AGAIN: u8 = 3;
         self.jit_traps += 1;
         if let Some(e) = self.heap.codes.get_mut(index) {
             e.traps = e.traps.saturating_add(1);
             if e.traps >= TOO_OFTEN && !e.flat && e.jit > 0 {
-                e.flat = true;
+                if e.retries < AGAIN {
+                    (e.retries, e.traps) = (e.retries + 1, 0);
+                } else {
+                    e.flat = true;
+                }
                 let slot = e.jit as usize - 1;
                 e.jit = 0;
                 (e.stale, e.misses, e.recompiles) = (false, 0, 0);
@@ -2814,7 +2827,7 @@ impl Vm {
                 self.jit_changes += 1;
             }
         }
-        self.jit_step(ip, depth, u64::MAX)
+        self.jit_step(ip, depth, expected)
     }
 
     /// The helper's work ([`crate::jit::Step`]).

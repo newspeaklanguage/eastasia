@@ -27,8 +27,8 @@
 //!   like any other and the frame is not touched; where it calls a method
 //!   or a closure, the frame is written just before the call.
 //!
-//! **Inlining.** Where a send's case is a small method that makes no
-//! closure, allocates nothing itself and has at most two sends that call, the method's blocks are in the
+//! **Inlining.** Where a send's case is a small method that allocates
+//! nothing itself but closures and has at most two sends that call, the method's blocks are in the
 //! graph ([`Scope`]), and the send goes to them instead of calling. The
 //! method's slots follow the caller's, where the interpreter would have
 //! them: the receiver in place or put below the arguments, the arguments,
@@ -224,15 +224,28 @@ pub enum End {
     /// A return from the frame.
     Return(Answer),
     /// A non-local return in a closure's body that is inlined: a return
-    /// from the frame, which is the closure's home, if it is a method's
-    /// frame and no method inlined between is one a return may not pass
-    /// (`ensure:`, a simulation root, the callback dispatch). Otherwise
-    /// the interpreter's.
+    /// from the closure's home, if no method inlined between is one a
+    /// return may not pass (`ensure:`, a simulation root, the callback
+    /// dispatch); otherwise the interpreter's. The home is an inlined
+    /// method, and the return goes on in its caller along the block's one
+    /// edge; or it is the frame compiled, if that is a method's frame,
+    /// and there is no edge.
     Home {
         /// What is answered.
         answer: Answer,
         /// The stack before the return.
         state: State,
+    },
+    /// In an inlined method or body: the instruction of `state` makes a
+    /// closure. The method's frame is written (the closure is made by its
+    /// activation, which the frame then has), and the closure made in
+    /// line, on the stack; the code goes on at `next` from what the stack
+    /// holds.
+    Closure {
+        /// The stack before the instruction.
+        state: State,
+        /// Where the code goes on: after the closure's body.
+        next: usize,
     },
     /// The instruction of `state` happens on the frame: anything that may
     /// call out and is not a send with feedback. The code then goes on at
@@ -281,10 +294,10 @@ pub struct Block {
     /// The slots the stack is known to hold on entry, whichever way the
     /// block is entered.
     pub clean: Vec<bool>,
-    /// For each slot on entry: the instruction of the method compiled
-    /// that made the closure it holds, if it is known to hold one,
-    /// whichever way the block is entered.
-    pub known: Vec<Option<usize>>,
+    /// For each slot on entry: the scope and the instruction that made
+    /// the closure it holds, if it is known to hold one, whichever way
+    /// the block is entered.
+    pub known: Vec<Option<(usize, usize)>>,
     /// Whether the block's send has been looked at for a closure's body
     /// to inline.
     seen: bool,
@@ -305,13 +318,16 @@ pub struct Scope {
     /// Which of the unit's methods to inline it is; `None` for the method
     /// compiled, and for a closure's body, which is that method's code.
     pub inline: Option<usize>,
-    /// For the body of a closure of the method compiled, inlined where
-    /// the closure is called: where the body starts and ends, and how
+    /// For the body of a closure, inlined where the closure is called: where the body starts and ends, and how
     /// many values the closure holds, which are the body's first locals.
     /// The slot [`Scope::bp`] holds the closure.
     pub closure: Option<(usize, usize, usize)>,
     /// The scope of the method whose send it is inlined at.
     pub parent: usize,
+    /// The scope of the method whose code and receiver are this scope's:
+    /// itself, or for a closure's body, the method the closure is of
+    /// (the scope that made the closure, or the home of that one).
+    pub home: usize,
     /// How many methods deep it is inlined: 0 for the method compiled.
     pub level: usize,
     /// The slot that is the method's first local.
@@ -484,8 +500,9 @@ struct Candidate {
     case: usize,
     /// Which of the unit's methods to inline; or
     inline: usize,
-    /// the instruction that made the closure whose body to inline.
-    closure: Option<usize>,
+    /// the scope and instruction that made the closure whose body to
+    /// inline.
+    closure: Option<(usize, usize)>,
     /// The stack before the send.
     state: State,
     /// Whether the receiver is on the stack.
@@ -520,6 +537,7 @@ impl Graph {
                 inline: None,
                 closure: None,
                 parent: 0,
+                home: 0,
                 level: 0,
                 base: 0,
                 bp: 0,
@@ -607,21 +625,16 @@ impl Graph {
                 let n = u.bytes.len();
                 (u, 0..n, unit.inlines[c.inline].args, u.local_count, None)
             }
-            Some(made) => {
-                let Some((copied, 1, Flow::Closure { after, .. })) = effect(unit, made) else {
+            Some((maker, made)) => {
+                let u = self.unit_of(unit, maker)?;
+                let Some((copied, 1, Flow::Closure { after, .. })) = effect(&u, made) else {
                     return None;
                 };
-                let (start, args) = (made + 4, (unit.bytes[made + 1] & 15) as usize);
+                let (start, args) = (made + 4, (u.bytes[made + 1] & 15) as usize);
                 if after - start > MAX_INLINE_BYTES {
                     return None;
                 }
-                (
-                    *unit,
-                    start..after,
-                    args,
-                    copied,
-                    Some((start, after, copied)),
-                )
+                (u, start..after, args, copied, Some((start, after, copied)))
             }
         };
         let depth = depths(&u)?;
@@ -643,6 +656,16 @@ impl Graph {
         slots.resize(base + locals, c.nil);
         let first = self.blocks.len();
         let (blocks, nodes) = (self.blocks.len(), self.nodes.len());
+        // Not the bodies of the closures it makes: those are other
+        // frames' code.
+        let mut leader = leader;
+        for ip in range.clone() {
+            if depth[ip] != NO_ENTRY
+                && let Some((_, _, Flow::Closure { after, .. })) = effect(&u, ip)
+            {
+                leader[ip + 4..after.min(u.bytes.len())].fill(false);
+            }
+        }
         let mut at = vec![None; u.bytes.len()];
         let mut count = first as u32;
         for ip in range.clone() {
@@ -655,9 +678,16 @@ impl Graph {
         let parent = self.blocks[c.block].scope;
         let mut found = Vec::new();
         self.scopes.push(Scope {
-            inline: c.closure.is_none().then_some(c.inline),
+            inline: match c.closure {
+                None => Some(c.inline),
+                Some((maker, _)) => self.scopes[maker].inline,
+            },
             closure,
             parent,
+            home: match c.closure {
+                None => scope,
+                Some((maker, _)) => self.scopes[maker].home,
+            },
             level: self.scopes[parent].level + 1,
             base,
             bp,
@@ -768,15 +798,21 @@ impl Graph {
         candidates: &mut impl Extend<Candidate>,
     ) -> Option<Block> {
         let bytes = u.bytes;
-        let (base, bp, args, after, parent, level, closure) = {
+        let (base, bp, args, after, parent, level, closure, home) = {
             let s = &self.scopes[scope];
-            (s.base, s.bp, s.args, s.next, s.parent, s.level, s.closure)
+            (
+                s.base, s.bp, s.args, s.next, s.parent, s.level, s.closure, s.home,
+            )
         };
         let inlined = scope != 0;
-        // A closure's body is the method compiled's code, and its receiver
-        // that method's.
-        let own = inlined && closure.is_none();
-        let code = if closure.is_some() { 0 } else { scope };
+        // A closure's body is its method's code, and its receiver that
+        // method's: the frame compiled's, or what an inlined method's
+        // slot holds.
+        let code = home;
+        let (home_bp, home_parent, home_next) = {
+            let h = &self.scopes[home];
+            (h.bp, h.parent, h.next)
+        };
         let entry = base + depth[start] as usize;
         if entry >= NO_ENTRY as usize {
             return None;
@@ -848,8 +884,8 @@ impl Graph {
                         }
                     }
                     if !wanted.is_empty() {
-                        let receiver = if own {
-                            slots[bp]
+                        let receiver = if home != 0 {
+                            slots[home_bp]
                         } else {
                             self.node(Op::Receiver, None)
                         };
@@ -938,7 +974,7 @@ impl Graph {
                             op::RETURN_NIL => self.node(Op::Nil, None),
                             op::RETURN_FALSE => self.node(Op::False, None),
                             op::RETURN_TRUE => self.node(Op::True, None),
-                            op::RETURN_SELF if own => slots[bp],
+                            op::RETURN_SELF if home != 0 => slots[home_bp],
                             op::RETURN_SELF => self.node(Op::Receiver, None),
                             _ => *slots.last()?,
                         };
@@ -952,15 +988,47 @@ impl Graph {
                         if opcode == 175 && d < 1 {
                             return None;
                         }
+                        let before = state(&slots);
+                        if home == 0 {
+                            break End::Home {
+                                answer: match opcode {
+                                    171 => Answer::Nil,
+                                    172 => Answer::False,
+                                    173 => Answer::True,
+                                    174 => Answer::Receiver,
+                                    _ => Answer::Value(*slots.last()?),
+                                },
+                                state: before,
+                            };
+                        }
+                        // The home is an inlined method: a return from
+                        // it, on in its caller.
+                        let answer = match opcode {
+                            171 => self.node(Op::Nil, None),
+                            172 => self.node(Op::False, None),
+                            173 => self.node(Op::True, None),
+                            174 => slots[home_bp],
+                            _ => *slots.last()?,
+                        };
+                        slots.truncate(home_bp);
+                        slots.push(answer);
+                        let to = self.block_at(home_parent, home_next)?;
+                        edges.push(Edge { to, slots });
                         break End::Home {
-                            answer: match opcode {
-                                171 => Answer::Nil,
-                                172 => Answer::False,
-                                173 => Answer::True,
-                                174 => Answer::Receiver,
-                                _ => Answer::Value(*slots.last()?),
-                            },
+                            answer: Answer::Value(answer),
+                            state: before,
+                        };
+                    }
+                    op::PUSH_CLOSURE if inlined => {
+                        let Flow::Closure { copied, after } = flow else {
+                            return None;
+                        };
+                        if d < copied || self.block_at(scope, after).is_none() {
+                            return None;
+                        }
+                        break End::Closure {
                             state: state(&slots),
+                            next: after,
                         };
                     }
                     _ => {
@@ -1047,7 +1115,7 @@ impl Graph {
                         let v = self.node(Op::Literal(code, i), None);
                         slots.push(v);
                     }
-                    op::PUSH_SELF if own => slots.push(slots[bp]),
+                    op::PUSH_SELF if home != 0 => slots.push(slots[home_bp]),
                     op::PUSH_NIL
                     | op::PUSH_FALSE
                     | op::PUSH_TRUE
@@ -1157,12 +1225,12 @@ impl Graph {
         #[derive(Clone, Copy, PartialEq)]
         enum K {
             Unset,
-            Known(usize),
+            Known((usize, usize)),
             Unknown,
         }
         // The ways into a block: from which, what its slots are in the
         // other's terms, and the slot a closure was just made in.
-        type Way = (usize, usize, Vec<Value>, Option<(usize, usize)>);
+        type Way = (usize, usize, Vec<Value>, Option<(usize, (usize, usize))>);
         let mut flows: Vec<Way> = Vec::new();
         for (p, b) in self.blocks.iter().enumerate() {
             for e in &b.edges {
@@ -1182,6 +1250,14 @@ impl Graph {
                     flows.push((p, t, state.slots[..keep].to_vec(), None));
                 }
             }
+            if let End::Closure { state, next } = &b.end
+                && let Some(t) = self.block_at(b.scope, *next)
+            {
+                let (taken, _, _) = effect(&u, state.ip)?;
+                let keep = state.slots.len().checked_sub(taken)?;
+                let made = Some((keep, (b.scope, state.ip)));
+                flows.push((p, t, state.slots[..keep].to_vec(), made));
+            }
             if let End::Out {
                 state,
                 next: Some(next),
@@ -1190,7 +1266,7 @@ impl Graph {
             {
                 let (taken, _, flow) = effect(&u, state.ip)?;
                 let keep = state.slots.len().checked_sub(taken)?;
-                let made = matches!(flow, Flow::Closure { .. }).then_some((keep, state.ip));
+                let made = matches!(flow, Flow::Closure { .. }).then_some((keep, (0, state.ip)));
                 flows.push((p, t, state.slots[..keep].to_vec(), made));
             }
         }
@@ -1246,7 +1322,7 @@ impl Graph {
             block.known = known
                 .into_iter()
                 .map(|k| match k {
-                    K::Known(ip) => Some(ip),
+                    K::Known(made) => Some(made),
                     _ => None,
                 })
                 .collect();
@@ -1296,7 +1372,15 @@ impl Graph {
             let Some(made) = block.known[k as usize] else {
                 continue;
             };
-            if (unit.bytes[made + 1] & 15) as usize != s.args {
+            // The scope that made it is still running here: the body
+            // takes its receiver from it.
+            if made.0 != 0 && !self.chain(block.scope).contains(&made.0) {
+                continue;
+            }
+            let Some(maker) = self.unit_of(unit, made.0) else {
+                continue;
+            };
+            if (maker.bytes[made.1 + 1] & 15) as usize != s.args {
                 continue;
             }
             let next = state.ip + instruction_length(u.bytes[state.ip]);
@@ -1370,7 +1454,7 @@ impl Graph {
                     }
                     written(state, &mut used);
                 }
-                End::Out { state, .. } => written(state, &mut used),
+                End::Out { state, .. } | End::Closure { state, .. } => written(state, &mut used),
                 End::Home { answer, state } => {
                     if let Answer::Value(v) = answer {
                         used(*v);
