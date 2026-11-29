@@ -46,8 +46,8 @@
 //! given the closure) the closure's body is inlined like a method: a
 //! scope whose code is the method compiled's, whose receiver is that
 //! method's, and whose first locals are the values the closure holds,
-//! read from it. A body that returns non-locally or makes a closure is
-//! not inlined.
+//! read from it. A body that makes a closure is not inlined. A non-local
+//! return in an inlined body is a return from the frame ([`End::Home`]).
 //!
 //! An inlined method may have a loop, but then no send of its own may
 //! call: what its sends call is inlined, or the method is not.
@@ -223,6 +223,17 @@ pub enum End {
     Framed(usize),
     /// A return from the frame.
     Return(Answer),
+    /// A non-local return in a closure's body that is inlined: a return
+    /// from the frame, which is the closure's home, if it is a method's
+    /// frame and no method inlined between is one a return may not pass
+    /// (`ensure:`, a simulation root, the callback dispatch). Otherwise
+    /// the interpreter's.
+    Home {
+        /// What is answered.
+        answer: Answer,
+        /// The stack before the return.
+        state: State,
+    },
     /// The instruction of `state` happens on the frame: anything that may
     /// call out and is not a send with feedback. The code then goes on at
     /// `next` from what the frame holds, if it goes on in this frame at
@@ -353,7 +364,7 @@ const MAX_INLINE_CALLS: usize = 2;
 const MAX_LEVELS: usize = 4;
 
 /// The most methods inlined into one.
-const MAX_INLINES: usize = 16;
+const MAX_INLINES: usize = 32;
 
 /// What kind of instruction the graph makes of one.
 enum Kind {
@@ -937,6 +948,21 @@ impl Graph {
                         edges.push(Edge { to, slots });
                         break End::Jump(to);
                     }
+                    171..=175 if closure.is_some() => {
+                        if opcode == 175 && d < 1 {
+                            return None;
+                        }
+                        break End::Home {
+                            answer: match opcode {
+                                171 => Answer::Nil,
+                                172 => Answer::False,
+                                173 => Answer::True,
+                                174 => Answer::Receiver,
+                                _ => Answer::Value(*slots.last()?),
+                            },
+                            state: state(&slots),
+                        };
+                    }
                     _ => {
                         if inlined {
                             return None;
@@ -1345,6 +1371,12 @@ impl Graph {
                     written(state, &mut used);
                 }
                 End::Out { state, .. } => written(state, &mut used),
+                End::Home { answer, state } => {
+                    if let Answer::Value(v) = answer {
+                        used(*v);
+                    }
+                    written(state, &mut used);
+                }
                 End::Return(Answer::Value(v)) => used(*v),
                 End::Return(_) | End::Jump(_) | End::Framed(_) => {}
             }

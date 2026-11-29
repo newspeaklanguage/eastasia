@@ -1783,6 +1783,51 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 };
                 self.ret(result);
             }
+            End::Home { answer, state } => {
+                let (f, o, fl) = (Self::flags(), u.object, u.frame);
+                let result = match answer {
+                    Answer::Nil => self.reg(REGS_NIL),
+                    Answer::False => self.reg(REGS_FALSE),
+                    Answer::True => self.reg(REGS_TRUE),
+                    Answer::Receiver => self.frame_field(fl.receiver),
+                    Answer::Value(v) => self.val(*v)?,
+                };
+                let slow = self.b.create_block();
+                // The frame is the home if it is a method's: the closure
+                // was made by it.
+                let zero = self.b.ins().iconst(I64, 0);
+                let own = self.frame_field(fl.closure);
+                let home = self.b.ins().icmp(IntCC::Equal, own, zero);
+                self.guard(home, slow);
+                // The frames there would be between: none of a method a
+                // return may not pass.
+                let stops = [REGS_ENSURE, REGS_SIMULATION_ROOT, REGS_CALLBACK_DISPATCH];
+                let chain = graph.chain(block.scope);
+                for &s in &chain[..chain.len().checked_sub(1)?] {
+                    let method = if graph.scopes[s].inline.is_some() {
+                        let method = self.target(s, TARGET_METHOD)?;
+                        self.guard(method, slow);
+                        method
+                    } else {
+                        self.frame_field(fl.method)
+                    };
+                    for stop in stops {
+                        let stop = self.reg(stop);
+                        let other = self.b.ins().icmp(IntCC::NotEqual, method, stop);
+                        self.guard(other, slow);
+                    }
+                    let header = self.b.ins().load(I64, f, method, o.header);
+                    let marked = self.b.ins().band_imm_u(header, o.simulation_root as i64);
+                    let plain = self.b.ins().icmp(IntCC::Equal, marked, zero);
+                    self.guard(plain, slow);
+                }
+                self.ret(result);
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                self.flush(block, state)?;
+                self.trap(block, state, None)?;
+            }
             End::Out { state, .. } => {
                 self.flush(block, state)?;
                 let post = (*self.posts.get(state.ip)?)?;
@@ -4150,6 +4195,58 @@ mod tests {
         assert_eq!(stack[4..], [0; 12]);
         assert_eq!(left, u64::MAX);
         assert_eq!(top as isize, -96);
+    }
+
+    #[test]
+    fn a_non_local_return_in_an_inlined_body_returns_from_the_frame() {
+        let _one = one();
+        let Some(mut jit) = Jit::new() else { return };
+        // A closure whose body returns 2 non-locally is sent `value`;
+        // after it the method would return 1.
+        let code = [
+            op::PUSH_CLOSURE,
+            0,
+            2,
+            0,
+            163,
+            175,
+            64,
+            158,
+            162,
+            op::RETURN_TOP,
+        ];
+        let mut value = site(Action::Value);
+        value[0].ip = 6;
+        let mut u = unit(&code, 0);
+        u.sites = &value;
+        (u.trap, u.step) = (leaving, leaving);
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        assert_eq!(g.scopes.len(), 2, "the body is inlined");
+        let body = &g.blocks[g.block_at(1, 4).expect("a block")];
+        assert!(matches!(body.end, End::Home { .. }));
+        let c = jit.compile(&u).expect("compiles");
+        let closure = [5u64 << 40, 3, 0, 0, 0];
+        let run = |own: u64| {
+            let mut stack = [0u64; 16];
+            let mut frames = [0u64; 24];
+            (frames[5], frames[7], frames[9]) = (2, 9001, own);
+            stack[2] = closure.as_ptr() as u64 + 1;
+            let mut serial = 40u64;
+            let mut regs = regs(&mut stack, &mut frames);
+            regs.frames_limit = usize::MAX as *mut u8;
+            regs.serial = &raw mut serial;
+            (regs.ensure, regs.simulation_root, regs.callback_dispatch) = (1, 3, 5);
+            LEFT.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+            let status = (c.entry)(&mut regs, 6);
+            let top = (regs.frame as usize).wrapping_sub(frames.as_ptr() as usize);
+            let left = LEFT.load(core::sync::atomic::Ordering::Relaxed);
+            (status, stack[0], top as isize, left)
+        };
+        // A method's frame is the closure's home: it returns 2.
+        assert_eq!(run(0), (RETURNED, 2 << 1, -96, u64::MAX));
+        // A closure's frame is not: the interpreter's, in the body's
+        // frame, at the return with its one operand.
+        assert_eq!(run(7), (0, 0, 96, 5 << 8 | 1));
     }
 
     #[test]
