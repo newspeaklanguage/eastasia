@@ -748,7 +748,17 @@ impl Graph {
                 .iter()
                 .any(|e| (blocks..=b).contains(&e.to))
         });
-        if looped {
+        // A method that makes a closure: its frame is written for the
+        // closure, as a call would push it, so inlining it gains only
+        // where the closure's body is inlined too.
+        let made: Vec<usize> = self.blocks[blocks..]
+            .iter()
+            .filter_map(|b| match &b.end {
+                End::Closure { state, .. } => Some(state.ip + 4),
+                _ => None,
+            })
+            .collect();
+        if looped || !made.is_empty() {
             let mut queue: std::collections::VecDeque<Candidate> = found.drain(..).collect();
             self.closures(unit, &mut queue);
             while let Some(next) = queue.pop_front() {
@@ -774,7 +784,12 @@ impl Graph {
                             _ => false,
                         })
             });
-            if calls {
+            let home = self.scopes[scope].home;
+            let lone = !made.is_empty()
+                && !self.scopes[scope + 1..].iter().any(|s| {
+                    s.home == home && s.closure.is_some_and(|(start, _, _)| made.contains(&start))
+                });
+            if (looped && calls) || lone {
                 let from = &mut self.blocks[c.block];
                 from.inlined.pop();
                 from.edges.pop();

@@ -3450,11 +3450,13 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.ins().brif(is, cut, &[], other, &[]);
         self.b.switch_to_block(cut);
         self.b.seal_block(cut);
+        self.b.set_cold_block(cut);
         let top = self.reg(REGS_FRAME);
         let here = self.b.ins().icmp(IntCC::Equal, top, frame);
         self.b.ins().brif(here, on, &[], pass, &[]);
         self.b.switch_to_block(pass);
         self.b.seal_block(pass);
+        self.b.set_cold_block(pass);
         // The call was made from an inlined scope, whose frame and those
         // of the scopes it is inlined in were pushed for it: the return
         // may have come down to one of those. The scope above it has
@@ -3466,6 +3468,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let outer = self.b.ins().iadd_imm_s(frame, -levels * i64::from(fl.size));
         for (k, &returned) in chain.iter().enumerate() {
             let scope = &graph.scopes[returned];
+            // Only a frame that made a closure is a home to return to.
+            // (One that something else took hold of may be too: the
+            // return is passed on then, and the interpreter goes on.)
+            if !self.homes(scope.parent) {
+                continue;
+            }
             let at = self
                 .b
                 .ins()
@@ -3475,6 +3483,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.b.ins().brif(landed, land, &[], miss, &[]);
             self.b.switch_to_block(land);
             self.b.seal_block(land);
+            self.b.set_cold_block(land);
             self.b
                 .ins()
                 .store(Self::flags(), outer, self.regs, REGS_FRAME);
@@ -3487,6 +3496,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.b.ins().jump(to, &[]);
             self.b.switch_to_block(miss);
             self.b.seal_block(miss);
+            self.b.set_cold_block(miss);
         }
         let unwound = self.b.ins().iconst(I64, UNWOUND as i64);
         self.b.ins().return_(&[unwound]);
@@ -3763,6 +3773,21 @@ impl<'a, 'u> Emitter<'a, 'u> {
             .blocks
             .iter()
             .any(|b| b.scope == index && matches!(b.end, End::Closure { .. }))
+    }
+
+    /// Whether a closure may have the frame of scope `index` as its home:
+    /// the scope's code makes one. For the frame compiled, in the code
+    /// compiled as it stands.
+    fn homes(&self, index: usize) -> bool {
+        if index != 0 {
+            return self.makes(index);
+        }
+        let bytes = self.u.bytes;
+        self.graph.blocks.iter().any(|b| {
+            b.scope == 0
+                && matches!(&b.end, End::Out { state, .. }
+                    if bytes.get(state.ip) == Some(&op::PUSH_CLOSURE))
+        })
     }
 
     /// The inlined scope `index` returns: if its frame was written and
@@ -4482,6 +4507,35 @@ mod tests {
         assert_eq!(body.edges.len(), 1);
         assert_eq!(Some(body.edges[0].to), g.block_at(0, 2));
         // And it all compiles.
+        let Some(mut jit) = Jit::new() else { return };
+        jit.compile(&u).expect("compiles");
+    }
+
+    #[test]
+    fn a_method_that_makes_a_closure_nothing_inlined_calls_is_not_inlined() {
+        // foo (code 7) answers the closure it makes: its frame would be
+        // written for the closure all the same.
+        let foo = [op::PUSH_CLOSURE, 0, 2, 0, 163, 175, op::RETURN_TOP];
+        let inlines = [Inline {
+            code: 7,
+            args: 0,
+            bytes: &foo,
+            local_count: 0,
+            literal_count: 0,
+            sites: &[],
+        }];
+        let code = [120, 64, op::RETURN_TOP];
+        let calls_foo = site(Action::Call { code: 7, locals: 0 });
+        let mut u = unit(&code, 1);
+        u.sites = &calls_foo;
+        u.inlines = &inlines;
+        let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+        assert_eq!(g.scopes.len(), 1);
+        assert!(
+            g.blocks
+                .iter()
+                .all(|b| b.scope == 0 && b.inlined.is_empty())
+        );
         let Some(mut jit) = Jit::new() else { return };
         jit.compile(&u).expect("compiles");
     }
