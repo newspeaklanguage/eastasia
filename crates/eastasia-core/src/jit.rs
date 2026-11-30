@@ -390,6 +390,157 @@ pub const MAX_INLINE_LOCALS: usize = 16;
 /// nothing pending; anything else means: return.
 pub type Step = extern "C" fn(*mut Regs, u64, u64, u64) -> u64;
 
+/// What an inlined method calls to leave for its instruction `ip`, which
+/// the stack already holds: `(regs, ip, depths, code, frames, written)`.
+/// The runtime pushes the method's frame and those of the methods it is
+/// inlined in ([`push_inlined`]: `frames` is where their [`Pushed`] are,
+/// outermost first, and `written` holds how many they are above its 32
+/// low bits, which say which of them are written already), and runs the
+/// instruction as the helper does, with the operand depth in the low 32
+/// bits of `depths`. `code` is the index of the unit's code, which the
+/// runtime counts this against; above its 32 bits, 0 if the code does not
+/// go on, else one more than the instruction it goes on at if the helper
+/// lets it. Then the runtime takes the frames off again
+/// ([`pop_inlined`]) and answers 0; if they cannot be taken off, it runs
+/// the instruction gone on at too (the operand depth there is above the
+/// 32 low bits of `depths`), and the code leaves.
+pub type Trap = extern "C" fn(*mut Regs, u64, u64, u64, u64, u64) -> u64;
+
+/// The frame of an inlined method, or of a closure's body, as the
+/// interpreter would have pushed it: what does not depend on the run.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Pushed {
+    /// Where the frame below goes on: after the send.
+    pub next: u64,
+    /// The slot of the frame compiled that holds its receiver (for a
+    /// closure's body, the closure), and the slot that is its first
+    /// local.
+    pub bp: u64,
+    /// See `bp`.
+    pub base: u64,
+    /// How many arguments it has.
+    pub args: u64,
+    /// One more than the index of the code of its method, whose entry in
+    /// the table of targets has the method; or 0 if its method is the
+    /// frame compiled's (a closure of that frame's making).
+    pub code: u64,
+    /// The slot that holds its method's receiver, where `code` is not 0.
+    pub receiver: u64,
+    /// Whether it is a closure's body.
+    pub closure: u64,
+    /// Whether its code must still be there for the frame to be taken
+    /// off again ([`Pushed::CODE`]), and whether it must have no
+    /// activation ([`Pushed::FREE`]).
+    pub checks: u64,
+}
+
+impl Pushed {
+    /// See [`Pushed::checks`].
+    pub const CODE: u64 = 1;
+    /// See [`Pushed::checks`].
+    pub const FREE: u64 = 2;
+}
+
+/// Writes the frames `chain` above the top frame, as the interpreter
+/// would have pushed them at their sends: each at the instruction after
+/// the send of the next, the last at `ip`, which becomes the top frame.
+/// Bit `k` of `written` says frame `k` is written already, but for where
+/// it goes on. Their serial numbers are in place.
+///
+/// # Safety
+///
+/// `regs` is what compiled code runs with: its top frame is the frame
+/// compiled, with room above it for the chain, and the stack holds what
+/// the chain's slots say.
+pub unsafe fn push_inlined(
+    regs: *mut Regs,
+    fl: &FrameLayout,
+    chain: &[Pushed],
+    written: u64,
+    ip: u64,
+) {
+    // SAFETY: the caller's condition.
+    unsafe {
+        let frame = (*regs).frame;
+        let at = |frame: *mut u8, offset: i32| frame.offset(offset as isize);
+        let lp = at(frame, fl.lp).cast::<u64>().read();
+        let slot = |k: u64| (*regs).stack.add((lp + k) as usize).read();
+        let mut below = frame;
+        for (k, p) in chain.iter().enumerate() {
+            let callee = at(below, fl.size);
+            at(below, fl.ip).cast::<u64>().write(p.next);
+            if written >> k & 1 == 0 {
+                let (method, literals, mixin, receiver, site_code) = if p.code != 0 {
+                    let t = &*(*regs).targets.add(p.code as usize - 1);
+                    (
+                        t.method,
+                        t.literals,
+                        t.mixin,
+                        slot(p.receiver),
+                        p.code as u32,
+                    )
+                } else {
+                    (
+                        at(frame, fl.method).cast::<u64>().read(),
+                        at(frame, fl.literals).cast::<u64>().read(),
+                        at(frame, fl.mixin).cast::<u64>().read(),
+                        at(frame, fl.receiver).cast::<u64>().read(),
+                        at(frame, fl.site_code).cast::<u32>().read(),
+                    )
+                };
+                let closure = if p.closure != 0 { slot(p.bp) } else { 0 };
+                for (v, offset) in [
+                    (method, fl.method),
+                    (literals, fl.literals),
+                    (mixin, fl.mixin),
+                    (receiver, fl.receiver),
+                    (0, fl.activation),
+                    (closure, fl.closure),
+                    (lp + p.bp, fl.bp),
+                    (p.args, fl.arg_count),
+                    (lp + p.base, fl.lp),
+                ] {
+                    at(callee, offset).cast::<u64>().write(v);
+                }
+                at(callee, fl.code).cast::<u32>().write(0);
+                at(callee, fl.site_code).cast::<u32>().write(site_code);
+            }
+            below = callee;
+        }
+        at(below, fl.ip).cast::<u64>().write(ip);
+        (*regs).frame = below;
+    }
+}
+
+/// Takes the frames `chain` off again, the last of which is the top
+/// frame, unless the code of one is gone or something took hold of one:
+/// answers whether it did.
+///
+/// # Safety
+///
+/// As [`push_inlined`], the frames pushed.
+pub unsafe fn pop_inlined(regs: *mut Regs, fl: &FrameLayout, chain: &[Pushed]) -> bool {
+    // SAFETY: the caller's condition.
+    unsafe {
+        let top = (*regs).frame;
+        for (k, p) in chain.iter().rev().enumerate() {
+            if p.checks & Pushed::CODE != 0 && (*(*regs).targets.add(p.code as usize - 1)).code == 0
+            {
+                return false;
+            }
+            let frame = top.offset(-(k as isize) * fl.size as isize);
+            if p.checks & Pushed::FREE != 0
+                && frame.offset(fl.activation as isize).cast::<u64>().read() != 0
+            {
+                return false;
+            }
+        }
+        (*regs).frame = top.offset(-(chain.len() as isize) * fl.size as isize);
+        true
+    }
+}
+
 /// What compiled code calls when code it called did not return in line:
 /// `(regs, its frame's serial number, the instruction after the send, the
 /// operands there, the code's epoch) -> status`, 0 if it may go on there
@@ -716,12 +867,8 @@ pub struct Unit<'a> {
     pub index: usize,
     /// The methods that may be inlined.
     pub inlines: &'a [Inline<'a>],
-    /// What an inlined method calls for the helper, once its frame is
-    /// pushed: `(regs, ip, depth, the index of this unit's code)`. As the
-    /// helper, and the runtime counts it against the unit's code. Above
-    /// the index's 32 bits: 0 if the code does not go on, else one more
-    /// than the instruction it goes on at if the helper lets it.
-    pub trap: Step,
+    /// What an inlined method calls for the helper ([`Trap`]).
+    pub trap: Trap,
     /// The helper.
     pub step: Step,
     /// See [`Resume`].
@@ -906,6 +1053,12 @@ impl Jit {
     pub fn new() -> Option<Jit> {
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").ok()?;
+        // Cranelift checks what it is given unless told not to, which
+        // takes as long as allocating registers; the unit tests have it
+        // check.
+        flags
+            .set("enable_verifier", if cfg!(test) { "true" } else { "false" })
+            .ok()?;
         flags.set("preserve_frame_pointers", "true").ok()?;
         let isa = cranelift_native::builder()
             .ok()?
@@ -963,7 +1116,7 @@ impl Jit {
         };
         // Given up halfway, the builder's state is not for the next
         // method.
-        let Some(max_depth) = emitted else {
+        let Some((max_depth, tables)) = emitted else {
             self.builder = FunctionBuilderContext::new();
             return None;
         };
@@ -981,6 +1134,7 @@ impl Jit {
         let bytes = code.code_buffer();
         let size = bytes.len();
         let address = self.memory.install(bytes)?;
+        self.memory.tables.extend(tables);
         // SAFETY: `address` is the start of the function just installed,
         // whose signature is `Entry`'s.
         let entry = unsafe { core::mem::transmute::<*const u8, Entry>(address) };
@@ -1066,6 +1220,10 @@ struct Emitter<'a, 'u> {
     step_signature: ir::SigRef,
     entry_signature: ir::SigRef,
     resume_signature: ir::SigRef,
+    trap_signature: ir::SigRef,
+    /// For each scope a trap has been generated in: what the runtime
+    /// writes its frames from. The code holds where it is.
+    tables: Vec<Option<Box<[Pushed]>>>,
     max_depth: usize,
 }
 
@@ -1096,6 +1254,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
         signature.params.extend([AbiParam::new(I64); 5]);
         signature.returns.push(AbiParam::new(I64));
         let resume_signature = b.import_signature(signature);
+        let mut signature = Signature::new(call_conv);
+        signature.params.extend([AbiParam::new(I64); 6]);
+        signature.returns.push(AbiParam::new(I64));
+        let trap_signature = b.import_signature(signature);
         let blocks = graph.scopes[0]
             .at
             .iter()
@@ -1186,6 +1348,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
             step_signature,
             entry_signature,
             resume_signature,
+            trap_signature,
+            tables: vec![None; graph.scopes.len()],
             max_depth: 0,
         }
     }
@@ -1274,7 +1438,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
         Some(())
     }
 
-    fn emit(mut self, config: cranelift_codegen::isa::TargetFrontendConfig) -> Option<usize> {
+    fn emit(
+        mut self,
+        config: cranelift_codegen::isa::TargetFrontendConfig,
+    ) -> Option<(usize, Vec<Box<[Pushed]>>)> {
         // The entry: the instruction the frame is at.
         self.reload();
         let entry = self.b.block_params(self.b.current_block()?)[1];
@@ -1302,7 +1469,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.ins().return_(&[zero]);
         self.b.seal_all_blocks();
         self.b.finalize(config);
-        Some(self.max_depth)
+        Some((self.max_depth, self.tables.into_iter().flatten().collect()))
     }
 
     /// The value `v` of the block being generated.
@@ -1507,51 +1674,106 @@ impl<'a, 'u> Emitter<'a, 'u> {
         if block.scope == 0 {
             return self.step(state.ip, state.slots.len(), next);
         }
-        let u = self.u;
-        let f = Self::flags();
-        let scope = &self.graph.scopes[block.scope];
-        let callee = self.record(block.scope, state, state.ip)?;
+        let (u, graph) = (self.u, self.graph);
+        let (f, fl) = (Self::flags(), u.frame);
+        let scope = &graph.scopes[block.scope];
+        // The runtime writes the frames, from what the table says of
+        // them: all it needs from here is their serial numbers, and
+        // which are written.
+        let chain = graph.chain(block.scope);
+        let table = self.table(block.scope)?;
+        let frame = self.b.use_var(self.frame);
+        let mut written = self.b.ins().iconst(I64, (chain.len() as i64) << 32);
+        for (k, &s) in chain.iter().enumerate() {
+            let serial = (*self.serials.get(s)?)?;
+            let at = i32::try_from(k + 1).ok()?.checked_mul(fl.size)? + fl.serial;
+            self.b.ins().store(f, serial, frame, at);
+            let flag = self.b.use_var(*self.written.get(s)?);
+            let bit = self.b.ins().ishl_imm_u(flag, k as i64);
+            written = self.b.ins().bor(written, bit);
+        }
         let ip = self.b.ins().iconst(I64, state.ip as i64);
-        self.b.ins().store(f, callee, self.regs, REGS_FRAME);
-        let depth = self
-            .b
-            .ins()
-            .iconst(I64, state.slots.len().checked_sub(scope.base)? as i64);
-        match next {
-            // The helper runs the instruction in the method's frame, and
-            // the code goes on if the helper lets it.
-            Some(next) => {
-                // Counted against this code: what the inlined method's
-                // site has learned since, this code does not know until
-                // it is compiled again. The runtime is told which code,
-                // and where to go on (and one, above the code's index).
-                let both = (next as i64 + 1) << 32 | i64::try_from(u.index).ok()?;
-                let helper = self.b.ins().iconst(I64, u.trap as usize as i64);
-                let expected = self.b.ins().iconst(I64, both);
-                let call = self.b.ins().call_indirect(
-                    self.step_signature,
-                    helper,
-                    &[self.regs, ip, depth, expected],
-                );
-                let status = self.b.inst_results(call)[0];
-                let on = self.b.create_block();
-                self.b.ins().brif(status, self.leave, &[], on, &[]);
-                self.b.switch_to_block(on);
-                self.b.seal_block(on);
-                self.back(block.scope, next)
-            }
-            None => {
-                let helper = self.b.ins().iconst(I64, u.trap as usize as i64);
-                let index = self.b.ins().iconst(I64, u.index as i64);
-                self.b.ins().call_indirect(
-                    self.step_signature,
-                    helper,
-                    &[self.regs, ip, depth, index],
-                );
-                self.b.ins().jump(self.leave, &[]);
-                Some(())
+        let depth = state.slots.len().checked_sub(scope.base)? as i64;
+        // Counted against this code: what the inlined method's site has
+        // learned since, this code does not know until it is compiled
+        // again. The runtime is told which code, and where to go on (and
+        // one, above the code's index).
+        let after = match next {
+            Some(next) => i64::from(self.depth_at(block.scope, next)?),
+            None => 0,
+        };
+        let depths = self.b.ins().iconst(I64, after << 32 | depth);
+        let both = next.map_or(0, |n| n as i64 + 1) << 32 | i64::try_from(u.index).ok()?;
+        let both = self.b.ins().iconst(I64, both);
+        let table = self.b.ins().iconst(I64, table as i64);
+        let helper = self.b.ins().iconst(I64, u.trap as usize as i64);
+        let call = self.b.ins().call_indirect(
+            self.trap_signature,
+            helper,
+            &[self.regs, ip, depths, both, table, written],
+        );
+        let Some(next) = next else {
+            self.b.ins().jump(self.leave, &[]);
+            return Some(());
+        };
+        // The code goes on if the helper lets it: the frames are taken
+        // off again. One whose scope makes a closure stays as written,
+        // since it may have an activation by now; any other is free
+        // (the runtime looked), and is written again if it is needed
+        // again, which costs less than carrying that it is written.
+        let status = self.b.inst_results(call)[0];
+        let on = self.b.create_block();
+        self.b.ins().brif(status, self.leave, &[], on, &[]);
+        self.b.switch_to_block(on);
+        self.b.seal_block(on);
+        for &s in &chain {
+            if self.makes(s) {
+                let one = self.b.ins().iconst(I64, 1);
+                self.b.def_var(*self.written.get(s)?, one);
             }
         }
+        self.reload();
+        let after = graph.block_at(block.scope, next)?;
+        let stub = (*self.stubs.get(after)?)?;
+        self.b.ins().jump(stub, &[]);
+        Some(())
+    }
+
+    /// Where the [`Pushed`] of the frames of scope `index` and of the
+    /// scopes it is inlined in are, outermost first.
+    fn table(&mut self, index: usize) -> Option<*const Pushed> {
+        if let Some(table) = self.tables.get(index)? {
+            return Some(table.as_ptr());
+        }
+        let (u, graph) = (self.u, self.graph);
+        let mut table = Vec::new();
+        for s in graph.chain(index) {
+            let scope = &graph.scopes[s];
+            let home = &graph.scopes[scope.home];
+            let code = match home.inline {
+                Some(inline) if scope.home != 0 => u.inlines.get(inline)?.code as u64 + 1,
+                _ => 0,
+            };
+            let method = scope.closure.is_none();
+            if method && code == 0 {
+                return None;
+            }
+            table.push(Pushed {
+                next: scope.next as u64,
+                bp: scope.bp as u64,
+                base: scope.base as u64,
+                args: scope.args as u64,
+                code,
+                receiver: home.bp as u64,
+                closure: u64::from(!method),
+                checks: if method { Pushed::CODE } else { 0 }
+                    | if self.makes(s) { 0 } else { Pushed::FREE },
+            });
+        }
+        let table = table.into_boxed_slice();
+        let at = table.as_ptr();
+        *self.tables.get_mut(index)? = Some(table);
+        Some(at)
     }
 
     /// The send being generated goes to the method inlined for the case
@@ -3950,6 +4172,10 @@ struct Memory {
     region: Option<(*mut u8, usize)>,
     used: usize,
     retired: Vec<(*mut u8, usize)>,
+    /// What the code holds the addresses of ([`Pushed`]), and that of
+    /// the code retired.
+    tables: Vec<Box<[Pushed]>>,
+    retired_tables: Vec<Box<[Pushed]>>,
 }
 
 const REGION: usize = 4 << 20;
@@ -3957,10 +4183,12 @@ const REGION: usize = 4 << 20;
 impl Memory {
     fn retire(&mut self) {
         self.retired.extend(self.region.take());
+        self.retired_tables.append(&mut self.tables);
         self.used = 0;
     }
 
     fn release(&mut self) {
+        self.retired_tables.clear();
         for (start, len) in self.retired.drain(..) {
             // SAFETY: a region `map` answered, which nothing runs in or
             // refers to any more (the caller's condition).
@@ -4041,6 +4269,10 @@ mod tests {
         1
     }
 
+    extern "C" fn never_trap(_: *mut Regs, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+        1
+    }
+
     extern "C" fn never_learn(_: *mut Regs, _: u64) -> u64 {
         0
     }
@@ -4048,6 +4280,23 @@ mod tests {
     extern "C" fn never_resume(_: *mut Regs, _: u64, _: u64, _: u64, _: u64) -> u64 {
         1
     }
+
+    const LAYOUT: FrameLayout = FrameLayout {
+        receiver: 0,
+        literals: 8,
+        mixin: 16,
+        bp: 24,
+        arg_count: 32,
+        lp: 40,
+        serial: 48,
+        method: 56,
+        activation: 64,
+        closure: 72,
+        code: 80,
+        site_code: 84,
+        ip: 88,
+        size: 96,
+    };
 
     fn unit(bytes: &[u8], locals: usize) -> Unit<'_> {
         Unit {
@@ -4057,25 +4306,10 @@ mod tests {
             common_arity: [Some(1); 32],
             small_fast: [true; 14],
             literal_base: 15,
-            frame: FrameLayout {
-                receiver: 0,
-                literals: 8,
-                mixin: 16,
-                bp: 24,
-                arg_count: 32,
-                lp: 40,
-                serial: 48,
-                method: 56,
-                activation: 64,
-                closure: 72,
-                code: 80,
-                site_code: 84,
-                ip: 88,
-                size: 96,
-            },
+            frame: LAYOUT,
             index: 0,
             inlines: &[],
-            trap: never,
+            trap: never_trap,
             step: never,
             resume: never_resume,
             learn: never_learn,
@@ -4372,7 +4606,7 @@ mod tests {
         value[0].ip = 9;
         let mut u = unit(&code, 1);
         u.sites = &value;
-        (u.trap, u.step) = (leaving, leaving);
+        (u.trap, u.step) = (trapping, leaving);
         let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
         // The slot above the local holds the closure made at 1, and its
         // body is inlined at the send.
@@ -4438,7 +4672,7 @@ mod tests {
         value[0].ip = 6;
         let mut u = unit(&code, 0);
         u.sites = &value;
-        (u.trap, u.step) = (leaving, leaving);
+        (u.trap, u.step) = (trapping, leaving);
         let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
         assert_eq!(g.scopes.len(), 2, "the body is inlined");
         let body = &g.blocks[g.block_at(1, 4).expect("a block")];
@@ -4578,6 +4812,29 @@ mod tests {
         1
     }
 
+    /// As the runtime's: the frames are pushed, and the code leaves.
+    extern "C" fn trapping(
+        regs: *mut Regs,
+        ip: u64,
+        depths: u64,
+        _: u64,
+        frames: u64,
+        written: u64,
+    ) -> u64 {
+        // SAFETY: the code compiled passes its table and the registers
+        // it was entered with, which the test made with room.
+        unsafe {
+            let chain =
+                core::slice::from_raw_parts(frames as *const Pushed, (written >> 32) as usize);
+            push_inlined(regs, &LAYOUT, chain, written & 0xffff_ffff, ip);
+        }
+        LEFT.store(
+            ip << 8 | depths & 0xffff_ffff,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        1
+    }
+
     /// Runs `local 0 foo` returned, with foo (the method of code 7, whose
     /// bytecode is given) inlined for receivers of lineage 5, on such a
     /// receiver. Answers the status, the stack, the two frames, the next
@@ -4600,7 +4857,7 @@ mod tests {
         let mut u = unit(&code, 1);
         u.sites = &call;
         u.inlines = &inlines;
-        (u.trap, u.step) = (leaving, leaving);
+        (u.trap, u.step) = (trapping, leaving);
         let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
         assert_eq!(g.scopes.len(), 2, "the method is inlined");
         let c = jit.compile(&u).expect("compiles");
@@ -4667,7 +4924,7 @@ mod tests {
         let mut u = unit(&code, 1);
         u.sites = &calls_foo;
         u.inlines = &inlines;
-        u.trap = leaving;
+        u.trap = trapping;
         u.step = leaving;
         let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
         assert_eq!(g.scopes.len(), 2, "the method is inlined");
@@ -4743,7 +5000,7 @@ mod tests {
         let mut u = unit(&code, 1);
         u.sites = &calls_foo;
         u.inlines = &inlines;
-        (u.trap, u.step) = (leaving, leaving);
+        (u.trap, u.step) = (trapping, leaving);
         let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
         assert_eq!(g.scopes.len(), 3, "both methods are inlined");
         assert_eq!((g.scopes[2].parent, g.scopes[2].level), (1, 2));

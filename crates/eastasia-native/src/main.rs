@@ -478,6 +478,7 @@ fn replay_log(args: &[String]) -> Result<ExitCode, ExitCode> {
     vm.set_jit_threshold(jit_threshold());
     vm.set_jit_profile(std::env::var_os("EASTASIA_JIT_PROFILE").is_some());
     let report = replay(&mut vm, &log, position, restored, Some(echo));
+    jit_report(&vm);
     eprintln!(
         "eastasia: replayed {} top-level events from checkpoint {k}, to log position {} of {}",
         report.top_level_events,

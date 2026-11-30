@@ -64,18 +64,72 @@ extern "C" fn jit_step(regs: *mut crate::jit::Regs, ip: u64, depth: u64, expecte
     vm.jit_step(ip as usize, depth as usize, expected)
 }
 
-/// What a method inlined in the code `index` calls to leave, its frame
-/// pushed ([`crate::jit::Unit`]'s `trap`).
-extern "C" fn jit_trap(regs: *mut crate::jit::Regs, ip: u64, depth: u64, index: u64) -> u64 {
+/// [`crate::jit::Trap`]: what a method inlined in the code `index` calls
+/// to leave.
+extern "C" fn jit_trap(
+    regs: *mut crate::jit::Regs,
+    ip: u64,
+    depths: u64,
+    index: u64,
+    frames: u64,
+    written: u64,
+) -> u64 {
+    const LOW: u64 = 0xffff_ffff;
+    let fl = frame_layout();
+    // SAFETY: compiled code passes where its code's table of the frames
+    // is, which lives as long as the code may run, and how many they are.
+    let chain = unsafe {
+        core::slice::from_raw_parts(
+            frames as *const crate::jit::Pushed,
+            (written >> 32) as usize,
+        )
+    };
+    // SAFETY: the registers compiled code runs with, the stack as the
+    // inlined method's frame has it, and room for the frames (the code
+    // checked when it went to each inlined method).
+    unsafe { crate::jit::push_inlined(regs, &fl, chain, written & LOW, ip) };
+    let expected = (index >> 32).checked_sub(1).unwrap_or(u64::MAX);
     // SAFETY: as in `jit_step`.
     let vm = unsafe { &mut *(*regs).vm.cast::<Vm>() };
-    let expected = (index >> 32).checked_sub(1).unwrap_or(u64::MAX);
-    vm.jit_trap(
+    let status = vm.jit_trap(
         ip as usize,
-        depth as usize,
-        (index & 0xffff_ffff) as usize,
+        (depths & LOW) as usize,
+        (index & LOW) as usize,
         expected,
-    )
+    );
+    if status != 0 || expected == u64::MAX {
+        return 1;
+    }
+    // SAFETY: the helper let the code go on, so the frames pushed are on
+    // top again.
+    if unsafe { crate::jit::pop_inlined(regs, &fl, chain) } {
+        return 0;
+    }
+    // The frames stay, and the interpreter goes on.
+    // SAFETY: as in `jit_step`.
+    let vm = unsafe { &mut *(*regs).vm.cast::<Vm>() };
+    vm.jit_step(expected as usize, (depths >> 32) as usize, u64::MAX);
+    1
+}
+
+/// Where a frame's fields are.
+fn frame_layout() -> crate::jit::FrameLayout {
+    crate::jit::FrameLayout {
+        receiver: core::mem::offset_of!(Frame, receiver) as i32,
+        literals: core::mem::offset_of!(Frame, literals) as i32,
+        mixin: core::mem::offset_of!(Frame, mixin) as i32,
+        bp: core::mem::offset_of!(Frame, bp) as i32,
+        arg_count: core::mem::offset_of!(Frame, arg_count) as i32,
+        lp: core::mem::offset_of!(Frame, lp) as i32,
+        serial: core::mem::offset_of!(Frame, serial) as i32,
+        method: core::mem::offset_of!(Frame, method) as i32,
+        activation: core::mem::offset_of!(Frame, activation) as i32,
+        closure: core::mem::offset_of!(Frame, closure) as i32,
+        code: core::mem::offset_of!(Frame, code) as i32,
+        site_code: core::mem::offset_of!(Frame, site_code) as i32,
+        ip: core::mem::offset_of!(Frame, ip) as i32,
+        size: core::mem::size_of::<Frame>() as i32,
+    }
 }
 
 /// [`crate::jit::Learn`].
@@ -2377,22 +2431,7 @@ impl Vm {
             common_arity,
             small_fast,
             literal_base,
-            frame: crate::jit::FrameLayout {
-                receiver: core::mem::offset_of!(Frame, receiver) as i32,
-                literals: core::mem::offset_of!(Frame, literals) as i32,
-                mixin: core::mem::offset_of!(Frame, mixin) as i32,
-                bp: core::mem::offset_of!(Frame, bp) as i32,
-                arg_count: core::mem::offset_of!(Frame, arg_count) as i32,
-                lp: core::mem::offset_of!(Frame, lp) as i32,
-                serial: core::mem::offset_of!(Frame, serial) as i32,
-                method: core::mem::offset_of!(Frame, method) as i32,
-                activation: core::mem::offset_of!(Frame, activation) as i32,
-                closure: core::mem::offset_of!(Frame, closure) as i32,
-                code: core::mem::offset_of!(Frame, code) as i32,
-                site_code: core::mem::offset_of!(Frame, site_code) as i32,
-                ip: core::mem::offset_of!(Frame, ip) as i32,
-                size: core::mem::size_of::<Frame>() as i32,
-            },
+            frame: frame_layout(),
             step: jit_step,
             resume: jit_resume,
             learn: jit_learn,
