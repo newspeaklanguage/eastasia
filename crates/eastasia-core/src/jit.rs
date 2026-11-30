@@ -261,6 +261,11 @@ pub const NO_SUCH_ENTRY: u64 = 3;
 /// `frame` and `sp` say so. Any other answer: the VM's own state is right.
 pub const RETURNED: u64 = 2;
 
+/// What [`Invoke`] answers when it did not call: the method's code is
+/// gone, or there is no room for its frame, its operands or one more
+/// level of the machine's stack. Nothing is done.
+pub const NOT_CALLED: u64 = 5;
+
 /// What compiled code answers after a non-local return in line: the
 /// frames down to the home method's are popped and the result is where
 /// that method's receiver was, as after [`RETURNED`], but the frames
@@ -555,6 +560,93 @@ pub type Learn = extern "C" fn(*mut Regs, u64) -> u64;
 
 /// A compiled function: `(regs, entry instruction)`.
 pub type Entry = extern "C" fn(*mut Regs, u64) -> u64;
+
+/// What compiled code calls for a send in line to a compiled method:
+/// `(regs, the method's target, the receiver, the frame, its first
+/// slot, the index of the method's code and one, the send's shape)`.
+/// The shape: the operand depth, above it the arguments (bit 16), the
+/// method's locals (bit 24), whether the receiver is on the stack (bit
+/// 31), and where the frame goes on (bit 32). Answers [`NOT_CALLED`], or
+/// what the method's code answered, its frame pushed as the interpreter
+/// would have pushed it ([`invoke`]).
+pub type Invoke = extern "C" fn(*mut Regs, *const Target, u64, *mut u8, *mut u64, u32, u64) -> u64;
+
+/// [`Invoke`], for a runtime whose frames are laid out as `fl` says.
+///
+/// # Safety
+///
+/// `regs` is what compiled code runs with; `frame` is the frame the send
+/// is in and `base` its first slot, the stack holding the send's
+/// operands; `target` is an entry of the table of targets.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn invoke(
+    regs: *mut Regs,
+    fl: &FrameLayout,
+    target: *const Target,
+    key: u64,
+    frame: *mut u8,
+    base: *mut u64,
+    site_code: u32,
+    shape: u64,
+) -> u64 {
+    // SAFETY: the caller's condition.
+    unsafe {
+        let (r, t) = (&mut *regs, &*target);
+        let (d, n) = ((shape & 0xffff) as usize, (shape >> 16 & 0xff) as usize);
+        let (count, present) = ((shape >> 24 & 0x7f) as usize, (shape >> 31 & 1) as usize);
+        let field = |frame: *mut u8, offset: i32| frame.offset(offset as isize);
+        let callee = field(frame, fl.size);
+        let locals = base.add(d + 1 - present);
+        if t.code == 0
+            || callee >= r.frames_limit
+            || r.room == 0
+            || locals.add(t.need as usize) > r.stack_limit
+        {
+            return NOT_CALLED;
+        }
+        // From here the send happens. A receiver that is not on the
+        // stack goes below the arguments.
+        if present == 0 {
+            for i in (d - n..d).rev() {
+                base.add(i + 1).write(base.add(i).read());
+            }
+            base.add(d - n).write(key);
+        }
+        field(frame, fl.ip).cast::<u64>().write(shape >> 32);
+        for i in 0..count {
+            locals.add(i).write(r.nil);
+        }
+        let serial = r.serial.read();
+        r.serial.write(serial + 1);
+        let lp = field(frame, fl.lp).cast::<u64>().read();
+        for (v, offset) in [
+            (serial, fl.serial),
+            (t.method, fl.method),
+            (t.literals, fl.literals),
+            (t.mixin, fl.mixin),
+            (key, fl.receiver),
+            (0, fl.activation),
+            (0, fl.closure),
+            (lp + (d - n - present) as u64, fl.bp),
+            (n as u64, fl.arg_count),
+            (lp + (d + 1 - present) as u64, fl.lp),
+            (0, fl.ip),
+        ] {
+            field(callee, offset).cast::<u64>().write(v);
+        }
+        field(callee, fl.code).cast::<u32>().write(0);
+        field(callee, fl.site_code).cast::<u32>().write(site_code);
+        r.frame = callee;
+        let room = r.room;
+        r.room = room - 1;
+        // SAFETY: a target's code is an `Entry`.
+        let code = core::mem::transmute::<usize, Entry>(t.code);
+        let status = code(regs, 0);
+        (*regs).room = room;
+        status
+    }
+}
 
 /// Where a frame's fields are, for compiled code.
 #[derive(Clone, Copy, Debug)]
@@ -873,6 +965,8 @@ pub struct Unit<'a> {
     pub step: Step,
     /// See [`Resume`].
     pub resume: Resume,
+    /// The runtime's [`Invoke`].
+    pub invoke: Invoke,
     /// See [`Learn`].
     pub learn: Learn,
     /// What the runtime calls this generation of compiled code.
@@ -1045,6 +1139,8 @@ pub struct Jit {
     pub inlined: usize,
     /// How many closures' bodies have been inlined.
     pub bodies: usize,
+    /// The time spent compiling, declined methods' too.
+    pub spent: std::time::Duration,
 }
 
 impl Jit {
@@ -1072,6 +1168,7 @@ impl Jit {
             compiled: 0,
             bytes: 0,
             declined: 0,
+            spent: std::time::Duration::ZERO,
             inlined: 0,
             bodies: 0,
         })
@@ -1089,7 +1186,9 @@ impl Jit {
 
     /// Compiles a method, or declines.
     pub fn compile(&mut self, u: &Unit) -> Option<Compiled> {
+        let start = std::time::Instant::now();
         let compiled = self.try_compile(u);
+        self.spent += start.elapsed();
         match &compiled {
             Some(c) => {
                 self.compiled += 1;
@@ -1221,6 +1320,7 @@ struct Emitter<'a, 'u> {
     entry_signature: ir::SigRef,
     resume_signature: ir::SigRef,
     trap_signature: ir::SigRef,
+    invoke_signature: ir::SigRef,
     /// For each scope a trap has been generated in: what the runtime
     /// writes its frames from. The code holds where it is.
     tables: Vec<Option<Box<[Pushed]>>>,
@@ -1258,6 +1358,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
         signature.params.extend([AbiParam::new(I64); 6]);
         signature.returns.push(AbiParam::new(I64));
         let trap_signature = b.import_signature(signature);
+        let mut signature = Signature::new(call_conv);
+        signature.params.extend([AbiParam::new(I64); 5]);
+        signature.params.push(AbiParam::new(ir::types::I32));
+        signature.params.push(AbiParam::new(I64));
+        signature.returns.push(AbiParam::new(I64));
+        let invoke_signature = b.import_signature(signature);
         let blocks = graph.scopes[0]
             .at
             .iter()
@@ -1349,6 +1455,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
             entry_signature,
             resume_signature,
             trap_signature,
+            invoke_signature,
             tables: vec![None; graph.scopes.len()],
             max_depth: 0,
         }
@@ -3538,6 +3645,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
         next: usize,
         slow: ir::Block,
     ) -> Option<()> {
+        if let Ok(count) = local_count {
+            return self.invoke(s, key, target, site_code, count, d, next, slow);
+        }
         let fl = self.u.frame;
         let f = Self::flags();
         let n = s.args;
@@ -3645,6 +3755,61 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.switch_to_block(other);
         self.b.seal_block(other);
         self.b.set_cold_block(other);
+        self.unwound(status, frame, on)?;
+        self.resume(own, next, on)?;
+        self.b.switch_to_block(on);
+        self.b.seal_block(on);
+        let scope = self.graph.blocks[self.send?.block].scope;
+        self.back(scope, next)
+    }
+
+    /// [`Emitter::call_at`] with a number of locals: the runtime pushes
+    /// the frame and calls ([`Invoke`]), one call here for what is
+    /// otherwise sixty instructions at every such send.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke(
+        &mut self,
+        s: &Site,
+        key: ir::Value,
+        target: ir::Value,
+        site_code: ir::Value,
+        count: usize,
+        d: usize,
+        next: usize,
+        slow: ir::Block,
+    ) -> Option<()> {
+        let (f, fl) = (Self::flags(), self.u.frame);
+        let (n, present) = (s.args, usize::from(s.ordinary));
+        if d >= 1 << 16 || n >= 1 << 8 || count >= 1 << 7 || next >= 1 << 31 {
+            return None;
+        }
+        self.max_depth = self.max_depth.max(d + 2);
+        let frame = self.b.use_var(self.frame);
+        let base = self.b.use_var(self.base);
+        let shape = (d | n << 16 | count << 24 | present << 31 | next << 32) as i64;
+        let shape = self.b.ins().iconst(I64, shape);
+        let helper = self.b.ins().iconst(I64, self.u.invoke as usize as i64);
+        let call = self.b.ins().call_indirect(
+            self.invoke_signature,
+            helper,
+            &[self.regs, target, key, frame, base, site_code, shape],
+        );
+        let status = self.b.inst_results(call)[0];
+        let returned = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::Equal, status, RETURNED as i64);
+        let (on, other) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(returned, on, &[], other, &[]);
+        self.b.switch_to_block(other);
+        self.b.seal_block(other);
+        self.b.set_cold_block(other);
+        let called = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::NotEqual, status, NOT_CALLED as i64);
+        self.guard(called, slow);
+        let own = self.b.ins().load(I64, f, frame, fl.serial);
         self.unwound(status, frame, on)?;
         self.resume(own, next, on)?;
         self.b.switch_to_block(on);
@@ -4273,6 +4438,19 @@ mod tests {
         1
     }
 
+    extern "C" fn invoking(
+        regs: *mut Regs,
+        target: *const Target,
+        key: u64,
+        frame: *mut u8,
+        base: *mut u64,
+        site_code: u32,
+        shape: u64,
+    ) -> u64 {
+        // SAFETY: compiled code's call.
+        unsafe { invoke(regs, &LAYOUT, target, key, frame, base, site_code, shape) }
+    }
+
     extern "C" fn never_learn(_: *mut Regs, _: u64) -> u64 {
         0
     }
@@ -4312,6 +4490,7 @@ mod tests {
             trap: never_trap,
             step: never,
             resume: never_resume,
+            invoke: invoking,
             learn: never_learn,
             epoch: 0,
             sites: &[],

@@ -184,7 +184,8 @@ fn jit_report(vm: &Vm) {
         && let Some((compiled, bytes, declined, entries, steps, resumes, again)) = vm.jit_report()
     {
         eprintln!(
-            "eastasia: {compiled} methods compiled ({bytes} bytes), {again} of them again, {declined} declined; {entries} entries from the loop, {steps} helper calls, {resumes} resumed"
+            "eastasia: {compiled} methods compiled ({bytes} bytes) in {:.3} s, {again} of them again, {declined} declined; {entries} entries from the loop, {steps} helper calls, {resumes} resumed",
+            vm.jit_spent().as_secs_f64()
         );
         let names = [
             "commit",

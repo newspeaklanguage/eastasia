@@ -140,6 +140,31 @@ extern "C" fn jit_learn(regs: *mut crate::jit::Regs, class: u64) -> u64 {
     0
 }
 
+/// [`crate::jit::Invoke`].
+extern "C" fn jit_invoke(
+    regs: *mut crate::jit::Regs,
+    target: *const crate::jit::Target,
+    key: u64,
+    frame: *mut u8,
+    base: *mut u64,
+    site_code: u32,
+    shape: u64,
+) -> u64 {
+    // SAFETY: compiled code's call.
+    unsafe {
+        crate::jit::invoke(
+            regs,
+            &frame_layout(),
+            target,
+            key,
+            frame,
+            base,
+            site_code,
+            shape,
+        )
+    }
+}
+
 /// [`crate::jit::Resume`].
 extern "C" fn jit_resume(
     regs: *mut crate::jit::Regs,
@@ -2021,6 +2046,11 @@ impl Vm {
             .map(|j| (j.inlined, j.bodies, self.jit_traps))
     }
 
+    /// The time the compiler has taken, for a report.
+    pub fn jit_spent(&self) -> std::time::Duration {
+        self.jit.as_ref().map_or_else(Default::default, |j| j.spent)
+    }
+
     /// Discards every compiled method (the program changed). Their code
     /// stays mapped: frames may be in it, and they leave at their next
     /// call out, by the epoch.
@@ -2434,6 +2464,7 @@ impl Vm {
             frame: frame_layout(),
             step: jit_step,
             resume: jit_resume,
+            invoke: jit_invoke,
             learn: jit_learn,
             epoch: self.jit_epoch << 32 | self.jit_codes.len() as u64,
         };
