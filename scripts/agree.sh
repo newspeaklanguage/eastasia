@@ -80,8 +80,12 @@ fi
 # one made under collector stress with the heap verified; a recording made
 # with the compiler, on Eurasia; the IDE session if there is one. JIT_GATE=1
 # adds a replay with every method compiled at its first activation, which
-# takes a couple of minutes.
+# takes a couple of minutes. The VM waits for each method's code where it
+# asks for it (EASTASIA_JIT_WAIT), so that every run compiles the same; the
+# last lines leave the compiler's thread to itself, when its code comes
+# when it comes.
 echo "== the compiler"
+export EASTASIA_JIT_WAIT=1
 EASTASIA_JIT=30 "$EA" "$OUT/base.eus" > "$OUT/eastasia-jit.txt" 2>&1 || true
 grep '>>' "$OUT/eastasia-jit.txt" | sort | cmp - "$OUT/eurasia-tests.txt" || { echo "the kernel tests differ compiled"; exit 1; }
 EASTASIA_JIT=30 matched "$EA" --replay "$OUT/eurasia.log"
@@ -97,5 +101,13 @@ fi
 if [ "${JIT_GATE:-}" = 1 ]; then
   EASTASIA_JIT=1 matched "$EA" --replay "$OUT/eurasia.log"
   EASTASIA_JIT=1 matched "$EA" --replay "$OUT/eurasia-stress.log" 2
+fi
+unset EASTASIA_JIT_WAIT
+EASTASIA_JIT=1 "$EA" "$OUT/base.eus" > "$OUT/eastasia-jit.txt" 2>&1 || true
+grep '>>' "$OUT/eastasia-jit.txt" | sort | cmp - "$OUT/eurasia-tests.txt" || { echo "the kernel tests differ compiled in the background"; exit 1; }
+EASTASIA_JIT=3 matched "$EA" --replay "$OUT/eurasia.log"
+EASTASIA_JIT=3 EASTASIA_GC_VERIFY=1 matched "$EA" --replay "$OUT/eurasia-stress.log"
+if [ -f target/ide/session.eurl ]; then
+  EASTASIA_JIT=5 matched "$EA" --replay target/ide/session.eurl
 fi
 echo "Agreement: genesis, the kernel tests, and replay in both directions, from the start and from a checkpoint, whatever each VM's collector does, compiled or interpreted."

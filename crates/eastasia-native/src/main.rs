@@ -171,8 +171,19 @@ fn exit_status(outcome: Result<Completion, VmError>) -> ExitCode {
 /// allocations, between clearing points.
 /// `EASTASIA_JIT=n`: compile a method at its nth activation or loop turn
 /// (design, section 7); unset or 0, nothing is compiled.
+/// `EASTASIA_JIT_WAIT`: the VM waits for a method's code where it asks for
+/// it, rather than run on while another thread compiles.
 fn jit_threshold() -> u32 {
     std::env::var("EASTASIA_JIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `EASTASIA_JIT_LAG=n`, for testing: code compiled on the other thread is
+/// taken only at every nth look for compiled code.
+fn jit_lag() -> u32 {
+    std::env::var("EASTASIA_JIT_LAG")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
@@ -199,6 +210,12 @@ fn jit_report(vm: &Vm) {
             if times != 0 {
                 eprintln!("eastasia: discarded for {name}: {times} times, {codes} methods' code");
             }
+        }
+        let [old, gone, changed] = vm.jit_dropped();
+        if old + gone + changed != 0 {
+            eprintln!(
+                "eastasia: code compiled and not used: {old} made before a discard of all, {gone} for methods gone or no longer wanting it, {changed} from what changed meanwhile"
+            );
         }
         if let Some((inlined, bodies, traps)) = vm.jit_inlining() {
             eprintln!(
@@ -240,6 +257,8 @@ fn run(args: &[String]) -> Result<ExitCode, ExitCode> {
     vm.set_heap_verification(std::env::var_os("EASTASIA_GC_VERIFY").is_some());
     vm.set_extra_collections(extra_collections());
     vm.set_jit_threshold(jit_threshold());
+    vm.set_jit_wait(std::env::var_os("EASTASIA_JIT_WAIT").is_some());
+    vm.set_jit_lag(jit_lag());
     vm.set_jit_profile(std::env::var_os("EASTASIA_JIT_PROFILE").is_some());
     vm.set_nursery_budget(
         std::env::var("EASTASIA_NURSERY")
@@ -416,6 +435,8 @@ fn record(args: &[String]) -> Result<ExitCode, ExitCode> {
     vm.set_heap_verification(std::env::var_os("EASTASIA_GC_VERIFY").is_some());
     vm.set_extra_collections(extra_collections());
     vm.set_jit_threshold(jit_threshold());
+    vm.set_jit_wait(std::env::var_os("EASTASIA_JIT_WAIT").is_some());
+    vm.set_jit_lag(jit_lag());
     vm.set_jit_profile(std::env::var_os("EASTASIA_JIT_PROFILE").is_some());
     let mut log = Log {
         checkpoint_every: every,
@@ -477,6 +498,8 @@ fn replay_log(args: &[String]) -> Result<ExitCode, ExitCode> {
     vm.set_heap_verification(std::env::var_os("EASTASIA_GC_VERIFY").is_some());
     vm.set_extra_collections(extra_collections());
     vm.set_jit_threshold(jit_threshold());
+    vm.set_jit_wait(std::env::var_os("EASTASIA_JIT_WAIT").is_some());
+    vm.set_jit_lag(jit_lag());
     vm.set_jit_profile(std::env::var_os("EASTASIA_JIT_PROFILE").is_some());
     let report = replay(&mut vm, &log, position, restored, Some(echo));
     jit_report(&vm);

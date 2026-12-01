@@ -1275,6 +1275,9 @@ pub(crate) struct CodeEntry {
     pub(crate) stale: bool,
     pub(crate) misses: u32,
     pub(crate) recompiles: u8,
+    /// One more than the place in the VM's compiled methods that code
+    /// being compiled for this method will take, or 0.
+    pub(crate) pending: u32,
     /// For compiled code: how often a method inlined in it left to the
     /// interpreter; and whether nothing is inlined in it any more, which
     /// is so once that has happened too often.
@@ -1298,6 +1301,7 @@ impl CodeEntry {
             stale: false,
             misses: 0,
             recompiles: 0,
+            pending: 0,
             traps: 0,
             retries: 0,
             flat: false,

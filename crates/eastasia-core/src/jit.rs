@@ -1123,83 +1123,99 @@ pub(crate) fn depths(u: &Unit) -> Option<Vec<u16>> {
     Some(depth)
 }
 
-/// The compiler and the memory its code lives in.
-pub struct Jit {
+/// A method that may be inlined, as a [`Job`] holds it ([`Inline`]).
+pub struct Callee {
+    /// The index of its code.
+    pub code: usize,
+    /// How many arguments it takes.
+    pub args: usize,
+    /// Its bytecode.
+    pub bytes: Vec<u8>,
+    /// Its locals.
+    pub local_count: usize,
+    /// How many literals it has.
+    pub literal_count: usize,
+    /// Its send sites.
+    pub sites: Vec<Site>,
+}
+
+/// A method to compile, with all the compiler reads: nothing of it is in
+/// the heap, so another thread may compile it while the program runs.
+pub struct Job {
+    /// The unit, but for its bytecode, sites and methods to inline.
+    pub unit: Unit<'static>,
+    /// The bytecode.
+    pub bytes: Vec<u8>,
+    /// The send sites.
+    pub sites: Vec<Site>,
+    /// The methods that may be inlined.
+    pub callees: Vec<Callee>,
+}
+
+impl Job {
+    fn generate(&self, generator: &mut Generator) -> Option<Generated> {
+        let inlines: Vec<Inline> = self
+            .callees
+            .iter()
+            .map(|c| Inline {
+                code: c.code,
+                args: c.args,
+                bytes: &c.bytes,
+                local_count: c.local_count,
+                literal_count: c.literal_count,
+                sites: &c.sites,
+            })
+            .collect();
+        generator.generate(&Unit {
+            bytes: &self.bytes,
+            sites: &self.sites,
+            inlines: &inlines,
+            ..self.unit
+        })
+    }
+}
+
+/// A method's machine code, not yet where it can run.
+pub struct Generated {
+    code: Vec<u8>,
+    /// What the code holds the addresses of.
+    tables: Vec<Box<[Pushed]>>,
+    /// For each instruction index, the operand depth there if it is an
+    /// entry, else [`NO_ENTRY`].
+    entries: Vec<u16>,
+    max_depth: usize,
+    inlined: usize,
+    bodies: usize,
+}
+
+/// A [`Job`] done: the unit's `epoch`, and its code unless the compiler
+/// declined.
+pub struct Done {
+    /// The job's unit's `epoch`.
+    pub token: u64,
+    /// The code.
+    pub generated: Option<Generated>,
+    took: std::time::Duration,
+}
+
+/// What makes machine code of a unit: Cranelift's state, kept from one
+/// method to the next.
+struct Generator {
     isa: OwnedTargetIsa,
     context: Context,
     builder: FunctionBuilderContext,
-    memory: Memory,
-    /// Methods compiled, and the bytes of their code.
-    pub compiled: usize,
-    /// See `compiled`.
-    pub bytes: usize,
-    /// Methods the compiler declined.
-    pub declined: usize,
-    /// Methods inlined into others.
-    pub inlined: usize,
-    /// How many closures' bodies have been inlined.
-    pub bodies: usize,
-    /// The time spent compiling, declined methods' too.
-    pub spent: std::time::Duration,
 }
 
-impl Jit {
-    /// A compiler for this machine, or `None` if Cranelift has no back end
-    /// for it or the system gives no executable memory.
-    pub fn new() -> Option<Jit> {
-        let mut flags = settings::builder();
-        flags.set("opt_level", "speed").ok()?;
-        // Cranelift checks what it is given unless told not to, which
-        // takes as long as allocating registers; the unit tests have it
-        // check.
-        flags
-            .set("enable_verifier", if cfg!(test) { "true" } else { "false" })
-            .ok()?;
-        flags.set("preserve_frame_pointers", "true").ok()?;
-        let isa = cranelift_native::builder()
-            .ok()?
-            .finish(settings::Flags::new(flags))
-            .ok()?;
-        Some(Jit {
+impl Generator {
+    fn new(isa: OwnedTargetIsa) -> Generator {
+        Generator {
             isa,
             context: Context::new(),
             builder: FunctionBuilderContext::new(),
-            memory: Memory::default(),
-            compiled: 0,
-            bytes: 0,
-            declined: 0,
-            spent: std::time::Duration::ZERO,
-            inlined: 0,
-            bodies: 0,
-        })
-    }
-
-    /// Retires all code compiled so far: nothing will enter it again.
-    pub fn retire(&mut self) {
-        self.memory.retire();
-    }
-
-    /// Unmaps retired code. No compiled code may be running.
-    pub fn release(&mut self) {
-        self.memory.release();
-    }
-
-    /// Compiles a method, or declines.
-    pub fn compile(&mut self, u: &Unit) -> Option<Compiled> {
-        let start = std::time::Instant::now();
-        let compiled = self.try_compile(u);
-        self.spent += start.elapsed();
-        match &compiled {
-            Some(c) => {
-                self.compiled += 1;
-                self.bytes += c.size;
-            }
-            None => self.declined += 1,
         }
-        compiled
     }
 
-    fn try_compile(&mut self, u: &Unit) -> Option<Compiled> {
+    fn generate(&mut self, u: &Unit) -> Option<Generated> {
         let depth = depths(u)?;
         let graph = Graph::build(u, &depth)?;
         let bodies = graph.scopes.iter().filter(|s| s.closure.is_some()).count();
@@ -1230,13 +1246,6 @@ impl Jit {
         if !code.buffer.relocs().is_empty() {
             return None;
         }
-        let bytes = code.code_buffer();
-        let size = bytes.len();
-        let address = self.memory.install(bytes)?;
-        self.memory.tables.extend(tables);
-        // SAFETY: `address` is the start of the function just installed,
-        // whose signature is `Entry`'s.
-        let entry = unsafe { core::mem::transmute::<*const u8, Entry>(address) };
         // The entries: where a block of the graph starts, and the
         // instructions that happen on the frame.
         let entries: Vec<u16> = depth
@@ -1244,12 +1253,203 @@ impl Jit {
             .enumerate()
             .map(|(ip, &d)| if graph.entry(ip) { d } else { NO_ENTRY })
             .collect();
-        self.inlined += inlined;
-        self.bodies += bodies;
+        Some(Generated {
+            code: code.code_buffer().to_vec(),
+            tables,
+            entries,
+            max_depth,
+            inlined,
+            bodies,
+        })
+    }
+}
+
+/// The thread that compiles, and the way to and from it.
+struct Worker {
+    jobs: std::sync::mpsc::Sender<Job>,
+    done: std::sync::mpsc::Receiver<Done>,
+}
+
+/// The compiler and the memory its code lives in. Machine code is made
+/// of a [`Job`] on a thread of the compiler's own ([`Jit::request`],
+/// [`Jit::poll`]), and put where it can run by the VM's thread
+/// ([`Jit::install`]), which alone touches that memory.
+pub struct Jit {
+    generator: Generator,
+    worker: Option<Worker>,
+    /// Jobs requested whose results `poll` has not answered.
+    outstanding: usize,
+    /// Results of jobs done on this thread, for want of another.
+    ready: std::collections::VecDeque<Done>,
+    memory: Memory,
+    /// Methods compiled, and the bytes of their code.
+    pub compiled: usize,
+    /// See `compiled`.
+    pub bytes: usize,
+    /// Methods the compiler declined.
+    pub declined: usize,
+    /// Methods inlined into others.
+    pub inlined: usize,
+    /// How many closures' bodies have been inlined.
+    pub bodies: usize,
+    /// The time spent making machine code, declined methods' too.
+    pub spent: std::time::Duration,
+}
+
+impl Jit {
+    /// A compiler for this machine, or `None` if Cranelift has no back end
+    /// for it or the system gives no executable memory.
+    pub fn new() -> Option<Jit> {
+        let mut flags = settings::builder();
+        flags.set("opt_level", "speed").ok()?;
+        // Cranelift checks what it is given unless told not to, which
+        // takes as long as allocating registers; the unit tests have it
+        // check.
+        flags
+            .set("enable_verifier", if cfg!(test) { "true" } else { "false" })
+            .ok()?;
+        flags.set("preserve_frame_pointers", "true").ok()?;
+        let isa = cranelift_native::builder()
+            .ok()?
+            .finish(settings::Flags::new(flags))
+            .ok()?;
+        Some(Jit {
+            generator: Generator::new(isa),
+            worker: None,
+            outstanding: 0,
+            ready: std::collections::VecDeque::new(),
+            memory: Memory::default(),
+            compiled: 0,
+            bytes: 0,
+            declined: 0,
+            spent: std::time::Duration::ZERO,
+            inlined: 0,
+            bodies: 0,
+        })
+    }
+
+    /// Retires all code compiled so far: nothing will enter it again.
+    pub fn retire(&mut self) {
+        self.memory.retire();
+    }
+
+    /// Unmaps retired code. No compiled code may be running.
+    pub fn release(&mut self) {
+        self.memory.release();
+    }
+
+    /// Compiles a method here and now, or declines.
+    pub fn compile(&mut self, u: &Unit) -> Option<Compiled> {
+        let start = std::time::Instant::now();
+        let generated = self.generator.generate(u);
+        self.spent += start.elapsed();
+        match generated {
+            Some(g) => self.install(g),
+            None => {
+                self.declined += 1;
+                None
+            }
+        }
+    }
+
+    /// Has `job` compiled; [`Jit::poll`] answers the result in time. The
+    /// compiler's thread starts with the first job; if the system gives
+    /// none, the job is done here.
+    pub fn request(&mut self, job: Job) {
+        self.outstanding += 1;
+        if self.worker.is_none() {
+            self.worker = Self::start(self.generator.isa.clone());
+        }
+        let job = match &self.worker {
+            Some(w) => match w.jobs.send(job) {
+                Ok(()) => return,
+                Err(back) => back.0,
+            },
+            None => job,
+        };
+        let start = std::time::Instant::now();
+        let generated = job.generate(&mut self.generator);
+        self.ready.push_back(Done {
+            token: job.unit.epoch,
+            generated,
+            took: start.elapsed(),
+        });
+    }
+
+    fn start(isa: OwnedTargetIsa) -> Option<Worker> {
+        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
+        let (results, done) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name(String::from("eastasia compiler"))
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let mut generator = Generator::new(isa);
+                for job in queue {
+                    let start = std::time::Instant::now();
+                    let generated = job.generate(&mut generator);
+                    let done = Done {
+                        token: job.unit.epoch,
+                        generated,
+                        took: start.elapsed(),
+                    };
+                    if results.send(done).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Worker { jobs, done })
+    }
+
+    /// Whether a job requested has not been answered.
+    pub fn outstanding(&self) -> bool {
+        self.outstanding != 0
+    }
+
+    /// A job done, if one is; with `wait`, the next one, unless none is
+    /// outstanding.
+    pub fn poll(&mut self, wait: bool) -> Option<Done> {
+        if self.outstanding == 0 {
+            return None;
+        }
+        let done = match self.ready.pop_front() {
+            Some(done) => done,
+            None => {
+                let w = self.worker.as_ref()?;
+                if wait {
+                    w.done.recv().ok()?
+                } else {
+                    w.done.try_recv().ok()?
+                }
+            }
+        };
+        self.outstanding -= 1;
+        self.spent += done.took;
+        if done.generated.is_none() {
+            self.declined += 1;
+        }
+        Some(done)
+    }
+
+    /// Puts machine code where it can run, or declines.
+    pub fn install(&mut self, g: Generated) -> Option<Compiled> {
+        let size = g.code.len();
+        let Some(address) = self.memory.install(&g.code) else {
+            self.declined += 1;
+            return None;
+        };
+        self.memory.tables.extend(g.tables);
+        // SAFETY: `address` is the start of the function just installed,
+        // whose signature is `Entry`'s.
+        let entry = unsafe { core::mem::transmute::<*const u8, Entry>(address) };
+        self.compiled += 1;
+        self.bytes += size;
+        self.inlined += g.inlined;
+        self.bodies += g.bodies;
         Some(Compiled {
             entry,
-            depth: entries.into(),
-            max_depth,
+            depth: g.entries.into(),
+            max_depth: g.max_depth,
             size,
         })
     }
@@ -5278,6 +5478,50 @@ mod tests {
         // Not a closure's, no activation, and the code is number 7.
         assert_eq!((foo[8], foo[9], foo[10]), (0, 0, 8 << 32));
         assert_eq!(serial, 41);
+    }
+
+    #[test]
+    fn a_job_is_compiled_on_the_compiler_s_thread() {
+        let Some(mut jit) = Jit::new() else { return };
+        // 3 + 4, returned to where the frame's receiver was.
+        let code = [
+            op::PUSH_INTEGER,
+            3,
+            0,
+            op::PUSH_INTEGER,
+            4,
+            0,
+            176,
+            op::RETURN_TOP,
+        ];
+        assert!(jit.poll(true).is_none());
+        for token in [7, 8] {
+            jit.request(Job {
+                unit: Unit {
+                    epoch: token,
+                    ..unit(&[], 1)
+                },
+                bytes: code.to_vec(),
+                sites: Vec::new(),
+                callees: Vec::new(),
+            });
+        }
+        assert!(jit.outstanding());
+        // In the order asked for.
+        let first = jit.poll(true).expect("done");
+        let second = jit.poll(true).expect("done");
+        assert_eq!((first.token, second.token), (7, 8));
+        assert!(!jit.outstanding() && jit.poll(false).is_none());
+        let c = jit
+            .install(second.generated.expect("compiles"))
+            .expect("installs");
+        let mut stack = [0u64; 16];
+        let mut frame = [0u64; 12];
+        frame[5] = 2;
+        let mut regs = regs(&mut stack, &mut frame);
+        assert_eq!((c.entry)(&mut regs, 0), RETURNED);
+        assert_eq!(stack[0], 7 << 1);
+        assert_eq!(jit.compiled, 1);
     }
 
     #[test]

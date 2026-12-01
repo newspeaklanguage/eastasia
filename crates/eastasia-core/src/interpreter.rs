@@ -626,8 +626,26 @@ pub struct Vm {
     jit_threshold: u32,
     jit: Option<alloc::boxed::Box<crate::jit::Jit>>,
     /// The compiled methods; a code table entry's `jit` is one more than
-    /// its index here.
-    jit_codes: Vec<crate::jit::Compiled>,
+    /// its index here. A method being compiled has its place already
+    /// (the entry's `pending`), empty.
+    jit_codes: Vec<Option<crate::jit::Compiled>>,
+    /// Whether the VM waits for a method's code once it has asked for it,
+    /// rather than run on while the compiler's thread makes it.
+    jit_wait: bool,
+    /// For testing what happens between asking for code and getting it:
+    /// if not 0, what the compiler's thread has done is taken only at
+    /// every so many looks for compiled code, and then all of it, waited
+    /// for. With `jit_lagged`, the looks since.
+    jit_lag: u32,
+    jit_lagged: u32,
+    /// Code the compiler's thread made that was not used: made before
+    /// all compiled code was discarded, for a method since gone or no
+    /// longer wanting it, and from what has changed since.
+    jit_dropped: [u64; 3],
+    /// Code made for methods that had none: each with its place in
+    /// `jit_codes` and the index of its method's code, to be installed
+    /// when the method is next at an entry.
+    jit_ready: Vec<(usize, usize, crate::jit::Generated)>,
     /// For each of `jit_codes`: the index of its method's code, the
     /// lineages its sends in line rely on (sorted), and whether it still
     /// holds: a commit that changes one of those lineages ends that.
@@ -762,6 +780,11 @@ impl Vm {
             jit_threshold: 0,
             jit: None,
             jit_codes: Vec::new(),
+            jit_wait: false,
+            jit_lag: 0,
+            jit_lagged: 0,
+            jit_dropped: [0; 3],
+            jit_ready: Vec::new(),
             jit_about: Vec::new(),
             jit_changes: 0,
             jit_targets: Vec::new(),
@@ -2011,6 +2034,27 @@ impl Vm {
         self.jit_threshold = if self.jit.is_some() { threshold } else { 0 };
     }
 
+    /// Whether the VM waits for each method's code where it asks for it
+    /// (as if it compiled there), rather than run on meanwhile.
+    pub fn set_jit_wait(&mut self, wait: bool) {
+        self.jit_wait = wait;
+    }
+
+    /// Code compiled and not used, for a report: made before all compiled
+    /// code was discarded, for a method since gone or no longer wanting
+    /// it, and from what has changed since.
+    pub fn jit_dropped(&self) -> [u64; 3] {
+        self.jit_dropped
+    }
+
+    /// For testing: what the compiler's thread has done is taken only at
+    /// every `lag`th look for compiled code (0: at every one), so that
+    /// much happens between asking for a method's code and getting it,
+    /// and the same in every run.
+    pub fn set_jit_lag(&mut self, lag: u32) {
+        self.jit_lag = lag;
+    }
+
     /// How often compiled code was discarded and how many methods' code
     /// went, by cause: a commit, lineages refreshed, a method's header
     /// set, its bytecode set, a slot of a method or mixin stored, a
@@ -2067,12 +2111,15 @@ impl Vm {
         self.jit_changes += 1;
         self.jit_codes.clear();
         self.jit_about.clear();
+        // What the compiler's thread is still making is of the old epoch,
+        // and dropped when it comes.
+        self.jit_ready.clear();
         self.jit_targets.fill(crate::jit::Target::NONE);
         if let Some(jit) = &mut self.jit {
             jit.retire();
         }
         for entry in &mut self.heap.codes {
-            entry.jit = 0;
+            (entry.jit, entry.pending) = (0, 0);
             (entry.stale, entry.misses, entry.recompiles) = (false, 0, 0);
             (entry.traps, entry.flat, entry.retries) = (0, false, 0);
         }
@@ -2087,6 +2134,17 @@ impl Vm {
             return None;
         }
         self.lineages_released();
+        if self.jit.as_ref().is_some_and(|j| j.outstanding()) {
+            if self.jit_lag == 0 {
+                self.jit_collect(None, false);
+            } else {
+                self.jit_lagged += 1;
+                if self.jit_lagged >= self.jit_lag {
+                    self.jit_lagged = 0;
+                    self.jit_collect(None, true);
+                }
+            }
+        }
         let f = self.frames.last()?;
         if f.code != 0 || f.site_code == 0 {
             return None;
@@ -2097,20 +2155,29 @@ impl Vm {
             return None;
         }
         if entry.jit == 0 {
-            if entry.invocations.max(entry.back_edges) < self.jit_threshold {
-                return None;
-            }
-            let compiled = self.compile(method, index);
-            let entry = &mut self.heap.codes[index];
-            match compiled {
-                Some((c, deps)) => self.jit_install(method, index, c, deps),
-                None => {
-                    entry.jit = -1;
+            if entry.pending == 0 {
+                if entry.invocations.max(entry.back_edges) < self.jit_threshold {
                     return None;
                 }
+                let Some(slot) = self.jit_request(method, index) else {
+                    self.heap.codes[index].jit = -1;
+                    return None;
+                };
+                if !self.jit_wait {
+                    return None;
+                }
+                self.jit_collect(Some(slot), false);
+            }
+            // Its code has come: this is where it is installed.
+            let slot = (self.heap.codes[index].pending as usize).checked_sub(1)?;
+            let k = self.jit_ready.iter().position(|r| r.0 == slot)?;
+            let (_, _, generated) = self.jit_ready.swap_remove(k);
+            self.jit_finish(slot, index, method, generated);
+            if self.heap.codes[index].jit <= 0 {
+                return None;
             }
         }
-        let c = &self.jit_codes[self.heap.codes[index].jit as usize - 1];
+        let c = self.jit_codes[self.heap.codes[index].jit as usize - 1].as_ref()?;
         let depth = *c.depth.get(ip)?;
         // The frame must have exactly the operands the compiler assumed.
         if depth == crate::jit::NO_ENTRY || self.stack.len() != lp + depth as usize {
@@ -2119,15 +2186,94 @@ impl Vm {
         Some((c.entry, ip, c.max_depth))
     }
 
-    /// Makes `c` the compiled code of `method`, whose code has index
-    /// `index`.
-    fn jit_install(
+    /// Takes what the compiler's thread has done. Code for a method that
+    /// is running compiled code (it was compiled again) is installed at
+    /// once; code for a method that has none waits in `jit_ready` for
+    /// the method to be at an entry; and what was made for code since
+    /// discarded, or for a method since gone, is dropped. With `until`,
+    /// waits for the job with that place; with `all`, for every job.
+    fn jit_collect(&mut self, until: Option<usize>, all: bool) {
+        let mut waiting = all || until.is_some();
+        while let Some(done) = self.jit.as_mut().and_then(|j| j.poll(waiting)) {
+            let slot = done.token as u32 as usize;
+            if until == Some(slot) && done.token >> 32 == self.jit_epoch {
+                waiting = all;
+            }
+            if done.token >> 32 != self.jit_epoch || slot >= self.jit_about.len() {
+                self.jit_dropped[0] += 1;
+                continue;
+            }
+            let (index, _, valid) = &mut self.jit_about[slot];
+            let (index, held) = (*index, *valid);
+            let Some(entry) = self
+                .heap
+                .codes
+                .get_mut(index)
+                .filter(|e| e.pending as usize == slot + 1)
+            else {
+                *valid = false;
+                self.jit_dropped[1] += 1;
+                continue;
+            };
+            let done_made = done.generated.is_some();
+            let Some(generated) = done.generated.filter(|_| held) else {
+                // Declined, or what it was compiled from has changed.
+                entry.pending = 0;
+                if held && entry.jit == 0 {
+                    entry.jit = -1;
+                }
+                if !held && done_made {
+                    self.jit_dropped[2] += 1;
+                }
+                *valid = false;
+                continue;
+            };
+            let running = entry.jit > 0;
+            match self
+                .jit_targets
+                .get(index)
+                .filter(|t| running && t.code != 0)
+            {
+                Some(t) => {
+                    let method = Value::from_bits(t.method);
+                    self.jit_finish(slot, index, method, generated);
+                    self.jit_recompiles += 1;
+                }
+                None => self.jit_ready.push((slot, index, generated)),
+            }
+        }
+    }
+
+    /// Installs the code made for `method`, whose code has index `index`
+    /// and whose place among the compiled methods is `slot`, unless what
+    /// it was compiled from has changed since.
+    fn jit_finish(
         &mut self,
-        method: Value,
+        slot: usize,
         index: usize,
-        c: crate::jit::Compiled,
-        deps: Vec<u32>,
+        method: Value,
+        generated: crate::jit::Generated,
     ) {
+        self.heap.codes[index].pending = 0;
+        if !self.jit_about[slot].2 {
+            self.jit_dropped[2] += 1;
+            return;
+        }
+        match self.jit.as_mut().and_then(|j| j.install(generated)) {
+            Some(c) => self.jit_install(slot, method, index, c),
+            None => {
+                self.jit_about[slot].2 = false;
+                let entry = &mut self.heap.codes[index];
+                if entry.jit == 0 {
+                    entry.jit = -1;
+                }
+            }
+        }
+    }
+
+    /// Makes `c` the compiled code of `method`, whose code has index
+    /// `index`, in its place `slot`.
+    fn jit_install(&mut self, slot: usize, method: Value, index: usize, c: crate::jit::Compiled) {
         let target = crate::jit::Target {
             code: c.entry as usize,
             method: method.to_bits(),
@@ -2135,11 +2281,8 @@ impl Vm {
             mixin: 0,
             need: c.max_depth as u64,
         };
-        self.jit_codes.push(c);
-        self.jit_about.push((index, deps, true));
-        let entry = &mut self.heap.codes[index];
-        entry.jit = self.jit_codes.len() as i64;
-        (entry.stale, entry.misses) = (false, 0);
+        self.jit_codes[slot] = Some(c);
+        self.heap.codes[index].jit = slot as i64 + 1;
         if self.jit_targets.len() <= index {
             self.jit_targets
                 .resize(self.heap.codes.len(), crate::jit::Target::NONE);
@@ -2348,10 +2491,13 @@ impl Vm {
         Some((sites, deps, calls))
     }
 
-    /// Compiles `method`, whose code has index `index`: the code, and the
-    /// lineages it relies on (what each answers to the sends compiled in
-    /// line, and SmallInteger's for arithmetic), sorted.
-    fn compile(&mut self, method: Value, index: usize) -> Option<(crate::jit::Compiled, Vec<u32>)> {
+    /// Asks for `method`, whose code has index `index`, to be compiled:
+    /// gathers what the compiler reads, notes the lineages the code will
+    /// rely on (what each answers to the sends compiled in line, and
+    /// SmallInteger's for arithmetic), and gives the code its place among
+    /// the compiled methods, which is the answer. `None` if the method
+    /// is not one the compiler takes.
+    fn jit_request(&mut self, method: Value, index: usize) -> Option<usize> {
         let (bytes, header, literals) = {
             let m = self.heap.method(method)?;
             (m.bytecode().clone(), m.header(), m.literals())
@@ -2385,14 +2531,7 @@ impl Vm {
         // The methods to inline: short ordinary ones those sites call,
         // unless methods inlined in this one have left too often.
         const MAX_INLINES: usize = 8;
-        struct Callee {
-            code: usize,
-            args: usize,
-            bytes: Rc<[u8]>,
-            locals: usize,
-            literals: usize,
-            sites: Vec<crate::jit::Site>,
-        }
+        use crate::jit::Callee;
         let mut callees: Vec<Callee> = Vec::new();
         if !self.heap.codes[index].flat {
             // What those call in turn is offered too.
@@ -2431,31 +2570,21 @@ impl Vm {
                 callees.push(Callee {
                     code,
                     args,
-                    bytes: callee_bytes,
-                    locals: callee_header.local_count as usize,
-                    literals: count,
+                    bytes: callee_bytes.to_vec(),
+                    local_count: callee_header.local_count as usize,
+                    literal_count: count,
                     sites: callee_sites,
                 });
             }
         }
-        let inlines: Vec<crate::jit::Inline> = callees
-            .iter()
-            .map(|c| crate::jit::Inline {
-                code: c.code,
-                args: c.args,
-                bytes: &c.bytes,
-                local_count: c.locals,
-                literal_count: c.literals,
-                sites: &c.sites,
-            })
-            .collect();
+        let slot = self.jit_codes.len();
         let unit = crate::jit::Unit {
-            sites: &sites,
+            sites: &[],
             index,
-            inlines: &inlines,
+            inlines: &[],
             trap: jit_trap,
             object: crate::object::raw::layout(),
-            bytes: &bytes,
+            bytes: &[],
             local_count: header.local_count as usize,
             literal_count,
             common_arity,
@@ -2466,11 +2595,22 @@ impl Vm {
             resume: jit_resume,
             invoke: jit_invoke,
             learn: jit_learn,
-            epoch: self.jit_epoch << 32 | self.jit_codes.len() as u64,
+            epoch: self.jit_epoch << 32 | slot as u64,
         };
         deps.sort_unstable();
         deps.dedup();
-        self.jit.as_mut()?.compile(&unit).map(|c| (c, deps))
+        self.jit.as_mut()?.request(crate::jit::Job {
+            unit,
+            bytes: bytes.to_vec(),
+            sites,
+            callees,
+        });
+        self.jit_codes.push(None);
+        self.jit_about.push((index, deps, true));
+        // What a site sees from here on, the code will not know.
+        let entry = &mut self.heap.codes[index];
+        (entry.pending, entry.stale, entry.misses) = (slot as u32 + 1, false, 0);
+        Some(slot)
     }
 
     /// Fills what compiled code reads, with room on the stack for `room`
@@ -2689,6 +2829,12 @@ impl Vm {
     fn jit_forward_targets(&mut self, fwd: &gc::Forwarding) {
         // Classes moved, and the mark bit of a fresh header may differ.
         self.jit_fresh = false;
+        let codes = &self.heap.codes;
+        self.jit_ready.retain(|r| {
+            codes
+                .get(r.1)
+                .is_some_and(|e| e.pending as usize == r.0 + 1)
+        });
         for index in 0..self.jit_targets.len() {
             let t = &mut self.jit_targets[index];
             if t.code == 0 {
@@ -2888,7 +3034,8 @@ impl Vm {
                     e.flat = true;
                 }
                 let slot = e.jit as usize - 1;
-                e.jit = 0;
+                // Code being made for it has the same methods in line.
+                (e.jit, e.pending) = (0, 0);
                 (e.stale, e.misses, e.recompiles) = (false, 0, 0);
                 if let Some(about) = self.jit_about.get_mut(slot) {
                     about.2 = false;
@@ -3373,7 +3520,7 @@ impl Vm {
             },
         );
         // Code compiled from the site does not know this lineage.
-        if news && entry.jit > 0 {
+        if news && (entry.jit > 0 || entry.pending != 0) {
             entry.stale = true;
         }
     }
@@ -3432,7 +3579,7 @@ impl Vm {
         let Some(e) = self.heap.codes.get_mut(index) else {
             return false;
         };
-        if !e.stale || e.jit <= 0 {
+        if !e.stale || e.jit <= 0 || e.pending != 0 {
             return false;
         }
         e.misses = e.misses.saturating_add(1);
@@ -3447,12 +3594,15 @@ impl Vm {
             return false;
         };
         let method = Value::from_bits(t.method);
-        let Some((c, deps)) = self.compile(method, index) else {
+        let Some(slot) = self.jit_request(method, index) else {
             return false;
         };
-        self.jit_install(method, index, c, deps);
-        self.jit_recompiles += 1;
-        true
+        // The old code runs on until the new has come.
+        if !self.jit_wait {
+            return false;
+        }
+        self.jit_collect(Some(slot), false);
+        self.heap.codes[index].jit as usize == slot + 1
     }
 
     /// [`Vm::record_site`], for the send instruction the top frame is at
