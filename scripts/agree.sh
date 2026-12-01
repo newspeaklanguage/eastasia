@@ -24,6 +24,9 @@ cargo build -q --release -p eastasia-native
 (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
 EA=$EASTASIA/target/release/eastasia
 EU=$EURASIA/target/release/eurasia
+# Eastasia compiles unless told not to; until the compiler's section, the
+# runs here are the interpreter's.
+export EASTASIA_JIT=0
 
 echo "== genesis"
 cp "$K/genesis.eus" "$OUT/genesis.eus"
@@ -82,8 +85,8 @@ fi
 # adds a replay with every method compiled at its first activation, which
 # takes a couple of minutes. The VM waits for each method's code where it
 # asks for it (EASTASIA_JIT_WAIT), so that every run compiles the same; the
-# last lines leave the compiler's thread to itself, when its code comes
-# when it comes.
+# lines after leave the compiler's thread to itself, when its code comes
+# when it comes; the last are Eastasia as it runs when told nothing.
 echo "== the compiler"
 export EASTASIA_JIT_WAIT=1
 EASTASIA_JIT=30 "$EA" "$OUT/base.eus" > "$OUT/eastasia-jit.txt" 2>&1 || true
@@ -109,5 +112,15 @@ EASTASIA_JIT=3 matched "$EA" --replay "$OUT/eurasia.log"
 EASTASIA_JIT=3 EASTASIA_GC_VERIFY=1 matched "$EA" --replay "$OUT/eurasia-stress.log"
 if [ -f target/ide/session.eurl ]; then
   EASTASIA_JIT=5 matched "$EA" --replay target/ide/session.eurl
+fi
+unset EASTASIA_JIT
+"$EA" "$OUT/base.eus" > "$OUT/eastasia-jit.txt" 2>&1 || true
+grep '>>' "$OUT/eastasia-jit.txt" | sort | cmp - "$OUT/eurasia-tests.txt" || { echo "the kernel tests differ as Eastasia runs by default"; exit 1; }
+matched "$EA" --replay "$OUT/eurasia.log"
+"$EA" --record "$OUT/eastasia-default.log" --checkpoint-every 500000 "$OUT/base.eus" > /dev/null 2>&1 || true
+matched "$EU" --replay "$OUT/eastasia-default.log"
+matched "$EU" --replay "$OUT/eastasia-default.log" 3
+if [ -f target/ide/session.eurl ]; then
+  matched "$EA" --replay target/ide/session.eurl
 fi
 echo "Agreement: genesis, the kernel tests, and replay in both directions, from the start and from a checkpoint, whatever each VM's collector does, compiled or interpreted."

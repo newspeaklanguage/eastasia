@@ -170,15 +170,20 @@ fn exit_status(outcome: Result<Completion, VmError>) -> ExitCode {
 /// `EASTASIA_GC_EXTRA`: collections of the VM's own, every so many
 /// allocations, between clearing points.
 /// `EASTASIA_JIT=n`: compile a method at its nth activation or loop turn
-/// (design, section 7); unset or 0, nothing is compiled.
+/// (design, section 7); 0, nothing is compiled; unset, at `JIT_THRESHOLD`.
 /// `EASTASIA_JIT_WAIT`: the VM waits for a method's code where it asks for
 /// it, rather than run on while another thread compiles.
 fn jit_threshold() -> u32 {
     std::env::var("EASTASIA_JIT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+        .unwrap_or(JIT_THRESHOLD)
 }
+
+/// The threshold when `EASTASIA_JIT` does not give one: below it neither
+/// the recorded IDE session nor the benchmarks gain, and the compiler's
+/// thread falls behind; above it the benchmarks lose (design, section 7.0).
+const JIT_THRESHOLD: u32 = 1000;
 
 /// `EASTASIA_JIT_LAG=n`, for testing: code compiled on the other thread is
 /// taken only at every nth look for compiled code.

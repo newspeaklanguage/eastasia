@@ -18,6 +18,8 @@ mkdir -p "$OUT"
 [ -f "$A/eastasia-tests.txt" ] || { echo "run scripts/agree.sh first"; exit 1; }
 cargo build -q --release -p eastasia-native
 EA=target/release/eastasia
+# The interpreter's runs: Eastasia compiles unless told not to.
+export EASTASIA_JIT=0
 
 echo "== the kernel tests under stress, the heap verified"
 for n in 5003 997 101; do
