@@ -1374,12 +1374,38 @@ impl Vm {
                     *slot = None;
                 }
             }
+            // What a frame keeps of its method may have moved with it: a
+            // method made since the last collection is young, and so are
+            // its literals and its mixin.
+            let nil = self.nil();
+            for f in &mut self.frames {
+                (f.literals, f.mixin) = self
+                    .heap
+                    .method(f.method)
+                    .map_or((nil, nil), |m| (m.literals(), m.mixin()));
+            }
         } else {
             self.flush_lookup_cache();
         }
         // What was learned at send sites is the heap's to keep right
         // (`Heap::compact`): a minor collection moves and frees nothing
         // it names.
+        if self.heap.verifying {
+            // What a frame keeps of its method is the method's.
+            let nil = self.nil();
+            for f in &self.frames {
+                let kept = self
+                    .heap
+                    .method(f.method)
+                    .map_or((nil, nil), |m| (m.literals(), m.mixin()));
+                assert!(
+                    kept == (f.literals, f.mixin),
+                    "after collection {}, a frame of {} keeps literals or a mixin that are not its method's",
+                    self.collections,
+                    self.method_selector(f.method),
+                );
+            }
+        }
         self.safepoint_at = 0;
         self.collections += 1;
         self.moves = self.moves.wrapping_add(1);
@@ -2314,6 +2340,8 @@ impl Vm {
         let small_lineage = self.heap.class_lineage(small_class);
         let float_class = self.roles.get(Role::FloatClass);
         let float_lineage = self.heap.class_lineage(float_class);
+        let string_class = self.roles.get(Role::StringClass);
+        let string_lineage = self.heap.class_lineage(string_class);
         let comparison = |native: Option<Native>| {
             use crate::jit::Comparison;
             Some(match native? {
@@ -2431,6 +2459,20 @@ impl Vm {
                                 && native == Some(Native::FloatSqrt) =>
                         {
                             Some(Action::Sqrt)
+                        }
+                        (MethodKind::Native, 0, false) if case.lineage == float_lineage => {
+                            match native {
+                                Some(Native::NumberAsInteger) => Some(Action::Truncate),
+                                Some(Native::FloatSin) => Some(Action::Sine),
+                                Some(Native::FloatCos) => Some(Action::Cosine),
+                                _ => None,
+                            }
+                        }
+                        (MethodKind::Native, 2, false)
+                            if case.lineage == string_lineage
+                                && native == Some(Native::CopyFromTo) =>
+                        {
+                            Some(Action::CopyString)
                         }
                         (MethodKind::Native, n, false) => match (native, n) {
                             (Some(Native::StringConcatenate), 1) => Some(Action::Concatenate),

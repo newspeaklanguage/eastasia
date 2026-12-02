@@ -303,9 +303,18 @@ const REGS_FLOAT_HEADER: i32 = 216;
 /// The longest String, in bytes, that compiled code makes by itself.
 pub const MAX_NEW_BYTES: i64 = 1024;
 
-/// What compiled code calls to fill a fresh String of `la + lb` bytes at
-/// `to` with the `la` bytes at `a` and then the `lb` bytes at `b`; the
-/// rest of its last word is zero, as in every String.
+/// What compiled code calls for the sine of the Float whose bits are
+/// `x`, as bits: the runtime's own function. The other parameters are not
+/// used.
+extern "C" fn sine(x: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    libm::sin(f64::from_bits(x)).to_bits()
+}
+
+/// As [`sine`], the cosine.
+extern "C" fn cosine(x: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    libm::cos(f64::from_bits(x)).to_bits()
+}
+
 /// What compiled code calls for whether the `n` bytes at `a` and at `b`
 /// are the same: 1 or 0. The other parameters are not used.
 extern "C" fn same_bytes(a: *const u8, b: *const u8, n: u64, _: u64, _: u64) -> u64 {
@@ -316,6 +325,9 @@ extern "C" fn same_bytes(a: *const u8, b: *const u8, n: u64, _: u64, _: u64) -> 
     }
 }
 
+/// What compiled code calls to fill a fresh String of `la + lb` bytes at
+/// `to` with the `la` bytes at `a` and then the `lb` bytes at `b`; the
+/// rest of its last word is zero, as in every String.
 extern "C" fn join(to: *mut u8, a: *const u8, la: u64, b: *const u8, lb: u64) -> u64 {
     let (la, lb) = (la as usize, lb as usize);
     let total = la + lb;
@@ -734,7 +746,7 @@ pub enum Action {
     Quo,
     /// See `Quo`.
     Rem,
-    /// A comparison native of a Float with another.
+    /// A comparison native of a Float with a Float or a SmallInteger.
     Compare(Comparison),
     /// The native `,` of a String with another: a fresh String.
     Concatenate,
@@ -757,6 +769,16 @@ pub enum Action {
     Sqrt,
     /// The native `=` of a String with another String.
     StringEquals,
+    /// The native `asInteger` of a Float whose whole part is a
+    /// SmallInteger.
+    Truncate,
+    /// The native `sin` of a Float: a fresh Float.
+    Sine,
+    /// The native `cos` of a Float: a fresh Float.
+    Cosine,
+    /// The native `copyFrom:to:` of an instance of String itself: a fresh
+    /// String.
+    CopyString,
 }
 
 impl Action {
@@ -3625,33 +3647,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 }
                 masked(self, o.code_mask, o.float)?;
                 let other = self.operand(d - 1)?;
-                let y = self.b.declare_var(ir::types::F64);
-                let (object, small, both) = (
-                    self.b.create_block(),
-                    self.b.create_block(),
-                    self.b.create_block(),
-                );
-                let tag = self.b.ins().band_imm_u(other, 1);
-                self.b.ins().brif(tag, object, &[], small, &[]);
-                self.b.switch_to_block(small);
-                self.b.seal_block(small);
-                let integer = self.b.ins().sshr_imm_u(other, 1);
-                let v = self.b.ins().fcvt_from_sint(ir::types::F64, integer);
-                self.b.def_var(y, v);
-                self.b.ins().jump(both, &[]);
-                self.b.switch_to_block(object);
-                self.b.seal_block(object);
-                let its = self.b.ins().load(I64, f, other, o.header);
-                let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
-                let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
-                self.guard(float, slow);
-                let v = self.b.ins().load(ir::types::F64, f, other, o.slots);
-                self.b.def_var(y, v);
-                self.b.ins().jump(both, &[]);
-                self.b.switch_to_block(both);
-                self.b.seal_block(both);
+                let y = self.number(other, slow);
                 let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
-                let y = self.b.use_var(y);
                 let v = match operation {
                     Arithmetic::Add => self.b.ins().fadd(x, y),
                     Arithmetic::Subtract => self.b.ins().fsub(x, y),
@@ -3702,6 +3699,104 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
                 let v = self.b.ins().sqrt(x);
                 let fresh = self.float(v, slow);
+                self.answer(fresh)
+            }
+            Action::Truncate => {
+                // Toward zero. A whole part that is no SmallInteger, and
+                // what is not a number, are the helper's.
+                if n != 0 {
+                    return None;
+                }
+                masked(self, o.code_mask, o.float)?;
+                let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
+                let least = self.b.ins().f64const(-((1u64 << 62) as f64));
+                let most = self.b.ins().f64const((1u64 << 62) as f64);
+                let above = self.b.ins().fcmp(FloatCC::GreaterThan, x, least);
+                let below = self.b.ins().fcmp(FloatCC::LessThan, x, most);
+                let within = self.b.ins().band(above, below);
+                self.guard(within, slow);
+                let whole = self.b.ins().fcvt_to_sint(I64, x);
+                let v = self.b.ins().ishl_imm_u(whole, 1);
+                self.answer(v)
+            }
+            Action::Sine | Action::Cosine => {
+                if n != 0 {
+                    return None;
+                }
+                masked(self, o.code_mask, o.float)?;
+                let x = self.b.ins().load(I64, f, key, o.slots);
+                let function = if action == Action::Sine {
+                    sine as *const () as usize
+                } else {
+                    cosine as *const () as usize
+                };
+                let function = self.b.ins().iconst(I64, function as i64);
+                let zero = self.b.ins().iconst(I64, 0);
+                let call = self.b.ins().call_indirect(
+                    self.resume_signature,
+                    function,
+                    &[x, zero, zero, zero, zero],
+                );
+                let bits = self.b.inst_results(call)[0];
+                let v = self
+                    .b
+                    .ins()
+                    .bitcast(ir::types::F64, MemFlagsData::new(), bits);
+                let fresh = self.float(v, slow);
+                self.answer(fresh)
+            }
+            Action::CopyString => {
+                // The bytes from the first position to the last, counted
+                // from one: 1 <= first, first - 1 <= last <= size. The
+                // operands are tagged, as twice what they are.
+                if n != 2 {
+                    return None;
+                }
+                masked(self, o.code_mask, o.string)?;
+                let from = self.operand(d - 2)?;
+                let to = self.operand(d - 1)?;
+                let tags = self.b.ins().bor(from, to);
+                let tags = self.b.ins().band_imm_u(tags, 1);
+                let small = self.b.ins().icmp_imm_u(IntCC::Equal, tags, 0);
+                self.guard(small, slow);
+                let first = self.reg(REGS_STRING_HEADER);
+                self.guard(first, slow);
+                let size = self.b.ins().load(ir::types::I32, f, key, o.size);
+                let size = self.b.ins().uextend(I64, size);
+                let from = self.b.ins().sshr_imm_u(from, 1);
+                let to = self.b.ins().sshr_imm_u(to, 1);
+                let positive = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, from, 1);
+                self.guard(positive, slow);
+                let within = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, to, size);
+                self.guard(within, slow);
+                let before = self.b.ins().iadd_imm_s(from, -1);
+                let total = self.b.ins().isub(to, before);
+                let short =
+                    self.b
+                        .ins()
+                        .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, total, MAX_NEW_BYTES);
+                self.guard(short, slow);
+                let padded = self.b.ins().iadd_imm_s(total, 7);
+                let padded = self.b.ins().band_imm_s(padded, -8);
+                let bytes = self.b.ins().iadd_imm_s(padded, 16);
+                self.reserve(bytes, 1, slow);
+                let fresh = self.take(bytes);
+                self.b.ins().store(f, first, fresh, o.header);
+                self.b.ins().store(f, total, fresh, o.size);
+                let slots = i64::from(o.slots);
+                let target = self.b.ins().iadd_imm_s(fresh, slots);
+                let a = self.b.ins().iadd_imm_s(key, slots);
+                let a = self.b.ins().iadd(a, before);
+                let zero = self.b.ins().iconst(I64, 0);
+                let join = self.b.ins().iconst(I64, join as *const () as usize as i64);
+                self.b.ins().call_indirect(
+                    self.resume_signature,
+                    join,
+                    &[target, a, total, a, zero],
+                );
                 self.answer(fresh)
             }
             Action::StringEquals => {
@@ -3762,20 +3857,15 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.answer(v)
             }
             Action::Compare(comparison) => {
-                // Of two Floats: false if either is not a number.
+                // With a Float, or a SmallInteger as the Float nearest
+                // it: false if either is not a number.
                 if n != 1 {
                     return None;
                 }
                 masked(self, o.code_mask, o.float)?;
                 let other = self.operand(d - 1)?;
-                let tag = self.b.ins().band_imm_u(other, 1);
-                self.guard(tag, slow);
-                let its = self.b.ins().load(I64, f, other, o.header);
-                let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
-                let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
-                self.guard(float, slow);
+                let y = self.number(other, slow);
                 let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
-                let y = self.b.ins().load(ir::types::F64, f, other, o.slots);
                 let condition = match comparison {
                     Comparison::Less => FloatCC::LessThan,
                     Comparison::Greater => FloatCC::GreaterThan,
@@ -3887,6 +3977,39 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.calling(d, |e, d, slow| e.call(s, key, code, locals, d, next, slow))
             }
         }
+    }
+
+    /// The operand of a Float's native as a float: a Float's value, or a
+    /// SmallInteger as the Float nearest it; to `slow` with anything else.
+    fn number(&mut self, other: ir::Value, slow: ir::Block) -> ir::Value {
+        let o = self.u.object;
+        let f = Self::flags();
+        let y = self.b.declare_var(ir::types::F64);
+        let (object, small, both) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let tag = self.b.ins().band_imm_u(other, 1);
+        self.b.ins().brif(tag, object, &[], small, &[]);
+        self.b.switch_to_block(small);
+        self.b.seal_block(small);
+        let integer = self.b.ins().sshr_imm_u(other, 1);
+        let v = self.b.ins().fcvt_from_sint(ir::types::F64, integer);
+        self.b.def_var(y, v);
+        self.b.ins().jump(both, &[]);
+        self.b.switch_to_block(object);
+        self.b.seal_block(object);
+        let its = self.b.ins().load(I64, f, other, o.header);
+        let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
+        let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
+        self.guard(float, slow);
+        let v = self.b.ins().load(ir::types::F64, f, other, o.slots);
+        self.b.def_var(y, v);
+        self.b.ins().jump(both, &[]);
+        self.b.switch_to_block(both);
+        self.b.seal_block(both);
+        self.b.use_var(y)
     }
 
     /// A fresh Float of the value given, NaN made canonical; to `slow`,
