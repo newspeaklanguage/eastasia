@@ -306,6 +306,16 @@ pub const MAX_NEW_BYTES: i64 = 1024;
 /// What compiled code calls to fill a fresh String of `la + lb` bytes at
 /// `to` with the `la` bytes at `a` and then the `lb` bytes at `b`; the
 /// rest of its last word is zero, as in every String.
+/// What compiled code calls for whether the `n` bytes at `a` and at `b`
+/// are the same: 1 or 0. The other parameters are not used.
+extern "C" fn same_bytes(a: *const u8, b: *const u8, n: u64, _: u64, _: u64) -> u64 {
+    // SAFETY: `a` and `b` are the bytes of two Strings of `n` bytes.
+    unsafe {
+        let n = n as usize;
+        u64::from(core::slice::from_raw_parts(a, n) == core::slice::from_raw_parts(b, n))
+    }
+}
+
 extern "C" fn join(to: *mut u8, a: *const u8, la: u64, b: *const u8, lb: u64) -> u64 {
     let (la, lb) = (la as usize, lb as usize);
     let total = la + lb;
@@ -739,6 +749,14 @@ pub enum Action {
     Float(Arithmetic),
     /// The native `asFloat` of a SmallInteger: a fresh Float.
     AsFloat,
+    /// A comparison native of a SmallInteger with another, at a send
+    /// that is not one of the instructions for arithmetic (a send to
+    /// the frame's receiver, in a method of the kernel's).
+    SmallCompare(Comparison),
+    /// The native `sqrt` of a Float: a fresh Float.
+    Sqrt,
+    /// The native `=` of a String with another String.
+    StringEquals,
 }
 
 impl Action {
@@ -3651,6 +3669,97 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let v = self.b.ins().fcvt_from_sint(ir::types::F64, integer);
                 let fresh = self.float(v, slow);
                 self.answer(fresh)
+            }
+            Action::SmallCompare(comparison) => {
+                // Of two SmallIntegers, whose tags are zero: as they
+                // are, signed.
+                if n != 1 || header.is_some() {
+                    return None;
+                }
+                let other = self.operand(d - 1)?;
+                let tag = self.b.ins().band_imm_u(other, 1);
+                let small = self.b.ins().icmp_imm_u(IntCC::Equal, tag, 0);
+                self.guard(small, slow);
+                let condition = match comparison {
+                    Comparison::Less => IntCC::SignedLessThan,
+                    Comparison::Greater => IntCC::SignedGreaterThan,
+                    Comparison::LessEqual => IntCC::SignedLessThanOrEqual,
+                    Comparison::GreaterEqual => IntCC::SignedGreaterThanOrEqual,
+                    Comparison::Equal => IntCC::Equal,
+                };
+                let test = self.b.ins().icmp(condition, key, other);
+                let truth = self.reg(REGS_TRUE);
+                let falsity = self.reg(REGS_FALSE);
+                let v = self.b.ins().select(test, truth, falsity);
+                self.answer(v)
+            }
+            Action::Sqrt => {
+                // IEEE 754: correctly rounded, as the runtime's is.
+                if n != 0 {
+                    return None;
+                }
+                masked(self, o.code_mask, o.float)?;
+                let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
+                let v = self.b.ins().sqrt(x);
+                let fresh = self.float(v, slow);
+                self.answer(fresh)
+            }
+            Action::StringEquals => {
+                // With another String: the same object, or as many bytes
+                // and the same ones. With anything else, the helper's.
+                if n != 1 {
+                    return None;
+                }
+                masked(self, o.code_mask, o.string)?;
+                let other = self.operand(d - 1)?;
+                let tag = self.b.ins().band_imm_u(other, 1);
+                self.guard(tag, slow);
+                let its = self.b.ins().load(I64, f, other, o.header);
+                let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
+                let string = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.string as i64);
+                self.guard(string, slow);
+                let truth = self.reg(REGS_TRUE);
+                let falsity = self.reg(REGS_FALSE);
+                let (differ, bytes, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                self.b.append_block_param(done, I64);
+                let identical = self.b.ins().icmp(IntCC::Equal, key, other);
+                self.b
+                    .ins()
+                    .brif(identical, done, &[truth.into()], differ, &[]);
+                self.b.switch_to_block(differ);
+                self.b.seal_block(differ);
+                let la = self.b.ins().load(ir::types::I32, f, key, o.size);
+                let la = self.b.ins().uextend(I64, la);
+                let lb = self.b.ins().load(ir::types::I32, f, other, o.size);
+                let lb = self.b.ins().uextend(I64, lb);
+                let long = self.b.ins().icmp(IntCC::Equal, la, lb);
+                self.b.ins().brif(long, bytes, &[], done, &[falsity.into()]);
+                self.b.switch_to_block(bytes);
+                self.b.seal_block(bytes);
+                let slots = i64::from(o.slots);
+                let a = self.b.ins().iadd_imm_s(key, slots);
+                let b = self.b.ins().iadd_imm_s(other, slots);
+                let zero = self.b.ins().iconst(I64, 0);
+                let same = self
+                    .b
+                    .ins()
+                    .iconst(I64, same_bytes as *const () as usize as i64);
+                let call = self.b.ins().call_indirect(
+                    self.resume_signature,
+                    same,
+                    &[a, b, la, zero, zero],
+                );
+                let equal = self.b.inst_results(call)[0];
+                let v = self.b.ins().select(equal, truth, falsity);
+                self.b.ins().jump(done, &[v.into()]);
+                self.b.switch_to_block(done);
+                self.b.seal_block(done);
+                let v = self.b.block_params(done)[0];
+                self.answer(v)
             }
             Action::Compare(comparison) => {
                 // Of two Floats: false if either is not a number.

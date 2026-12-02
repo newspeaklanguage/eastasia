@@ -2426,8 +2426,15 @@ impl Vm {
                         (MethodKind::Native, 0, true) if native == Some(Native::NumberAsFloat) => {
                             Some(Action::AsFloat)
                         }
+                        (MethodKind::Native, 0, false)
+                            if case.lineage == float_lineage
+                                && native == Some(Native::FloatSqrt) =>
+                        {
+                            Some(Action::Sqrt)
+                        }
                         (MethodKind::Native, n, false) => match (native, n) {
                             (Some(Native::StringConcatenate), 1) => Some(Action::Concatenate),
+                            (Some(Native::StringEquals), 1) => Some(Action::StringEquals),
                             (Some(Native::ClosureNumArgs), 0) => Some(Action::NumArgs),
                             (Some(Native::ClosureValueWithArguments), 1) => {
                                 Some(Action::ValueWithArguments)
@@ -2453,7 +2460,7 @@ impl Vm {
                             Some(Native::IntegerBitAnd) => Some(Action::BitAnd),
                             Some(Native::IntegerBitOr) => Some(Action::BitOr),
                             Some(Native::IntegerBitXor) => Some(Action::BitXor),
-                            _ => None,
+                            _ => comparison(native).map(Action::SmallCompare),
                         },
                         _ => None,
                     };
