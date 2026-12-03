@@ -588,6 +588,12 @@ pub struct Vm {
     /// Restored into a new host: the next [`Vm::continue_run`] begins a new
     /// incarnation.
     incarnation_pending: bool,
+    /// The host references given to the VM (as Aliens) since the last
+    /// report of those released (FFI design, section 6), and those then
+    /// still held: at a full clearing point, those no Alien holds go to
+    /// [`Host::released`]. Not part of a checkpoint: a restore kills every
+    /// Alien.
+    host_references: alloc::collections::BTreeSet<u32>,
     /// The global lookup cache. It holds references, so it is cleared
     /// whenever objects move or are forwarded (a collection, a commit) and
     /// whenever a method or mixin is written; like psoup's, it is not
@@ -766,6 +772,7 @@ impl Vm {
             interrupt_countdown: INTERRUPT_INTERVAL,
             safepoint_at: 0,
             incarnation_pending: false,
+            host_references: alloc::collections::BTreeSet::new(),
             lookup_cache: alloc::vec![None; LOOKUP_CACHE_SIZE],
             small_lineage: UNKNOWN_LINEAGE,
             feedback_epoch: 0,
@@ -1253,9 +1260,41 @@ impl Vm {
                     cleared: self.heap.take_cleared(),
                     next: self.gc_budget,
                 });
+                if full {
+                    self.report_released(host);
+                }
                 statistics
             }
         }
+    }
+
+    /// After a full collection: tells the host which of the references it
+    /// gave are held by no Alien now (FFI design, section 6). Only a full
+    /// collection knows that of old Aliens; a replay's clearing points
+    /// report nothing, since its host has no objects.
+    fn report_released(&mut self, host: &mut dyn Host) {
+        if self.host_references.is_empty() {
+            return;
+        }
+        let mut live = alloc::collections::BTreeSet::new();
+        for v in self.heap.objects() {
+            if let Some(r) = natives::alien_reference_in(&self.heap, &self.roles, v) {
+                live.insert(r);
+            }
+        }
+        let released: Vec<u32> = self
+            .host_references
+            .iter()
+            .copied()
+            .filter(|r| !live.contains(r))
+            .collect();
+        if released.is_empty() {
+            return;
+        }
+        for r in &released {
+            self.host_references.remove(r);
+        }
+        host.released(&released);
     }
 
     /// Clears what a log says was cleared: elements of WeakArrays, and
@@ -1793,6 +1832,7 @@ impl Vm {
     /// of its own, after the turn under way.
     pub fn restored_into_new_host(&mut self) {
         self.incarnation_pending = true;
+        self.host_references.clear();
         let alien_class = self.roles.get(Role::AlienClass);
         let nil = self.nil();
         let dead = Value::small_integer(-1).expect("small");
@@ -1840,7 +1880,47 @@ impl Vm {
                 }
             }
         }
+        // The kernel asks the new host how it names methods.
+        if let Some((kernel, i)) = self.host_names_slot() {
+            let kernel_class = self.heap.class(kernel).expect("an object");
+            let kernels: Vec<Value> = self
+                .heap
+                .objects()
+                .filter(|&v| self.heap.class(v) == Some(kernel_class))
+                .collect();
+            for k in kernels {
+                if let Some(values) = self.heap.regular_slots_mut(k)
+                    && i < values.len()
+                {
+                    values[i] = nil;
+                }
+            }
+        }
         self.notify_restore_handler("restored");
+    }
+
+    /// The kernel's slot `hostNamesFully` (the answer `hostNamesMethodsFully`
+    /// keeps: nil until the host is asked, then whether it names methods by
+    /// whole selectors): the kernel module holding it, which encloses the
+    /// Alien class, and the slot's index; `None` for a kernel without it.
+    fn host_names_slot(&self) -> Option<(Value, usize)> {
+        let alien_class = self.roles.get(Role::AlienClass);
+        let kernel = self.heap.behavior(alien_class)?.enclosing_object();
+        let class = self.heap.class(kernel)?;
+        let mixin = self.heap.mixin(self.heap.behavior(class)?.mixin())?;
+        let names = self.heap.array_elements(mixin.slot_names())?;
+        // A slot's name, or a triple {name. isMutable. access}, as in
+        // `lazy_slot_indices`.
+        let k = names.iter().position(|&declaration| {
+            let name = match self.heap.array_elements(declaration) {
+                Some(triple) if !triple.is_empty() => triple[0],
+                _ => declaration,
+            };
+            self.heap.string_bytes(name) == Some(&b"hostNamesFully"[..])
+        })?;
+        let slots = self.heap.regular_slots(kernel)?;
+        let index = slots.len().checked_sub(names.len())? + k;
+        Some((kernel, index))
     }
 
     /// Begins an incarnation (contract design, section 6): every start, a
@@ -4212,6 +4292,19 @@ impl Vm {
         if class != alien_class || alien_class == self.nil() {
             return Ok(None);
         }
+        // The kernel forwards by first keyword on a host it knows to name
+        // methods so, and by whole selector on one it knows to name them by
+        // whole selectors (hostNamesMethodsFully, Eastasia's FFI design,
+        // sections 3 and 10.6); until it knows, its method runs and asks.
+        let mut whole = false;
+        if let Some((kernel, i)) = self.host_names_slot() {
+            let answer = self.heap.regular_slots(kernel).expect("slots")[i];
+            if answer == self.roles.get(Role::True) {
+                whole = true;
+            } else if answer != self.roles.get(Role::False) {
+                return Ok(None);
+            }
+        }
         let Some(perform) = self.lookup_ordinary(class, b"perform:withArguments:")? else {
             return Ok(None);
         };
@@ -4221,6 +4314,9 @@ impl Vm {
         }
         if n == 0 && sel == b"isDead" {
             return Ok(None);
+        }
+        if whole {
+            return Ok(Some((AlienSend::Call(selector), perform)));
         }
         let first = match sel.iter().position(|&b| b == b':') {
             None => &sel[..],
@@ -6070,8 +6166,10 @@ impl Vm {
             return Ok(HostValue::Bool(false));
         }
         if let Some(n) = v.as_small_integer() {
+            // Beyond 2^53 exactly, as an Integer (Eastasia's FFI design,
+            // section 4): a host that takes none refuses it.
             if n.abs() > natives::HOST_EXACT {
-                return Err(Reason::OutOfRange(index));
+                return Ok(HostValue::Integer(n));
             }
             return Ok(HostValue::Number(n as f64));
         }
@@ -6095,7 +6193,13 @@ impl Vm {
                 self.expats.push((v, self.current as u32));
                 Ok(HostValue::Expat(id))
             }
-            Some(Format::LargeInteger) => Err(Reason::OutOfRange(index)),
+            Some(Format::LargeInteger) => {
+                let (negative, magnitude) = self.heap.large_integer(v).expect("a large integer");
+                crate::bigint::BigInt::from_bytes(negative, magnitude)
+                    .to_i64()
+                    .map(HostValue::Integer)
+                    .ok_or(Reason::OutOfRange(index))
+            }
             _ => Err(Reason::WrongKind(index)),
         }
     }
@@ -6123,12 +6227,33 @@ impl Vm {
                     self.heap.allocate(class, space, Body::Float(x))
                 }
             }
+            HostValue::Integer(n) => match Value::small_integer(n) {
+                Some(v) => v,
+                None => {
+                    let (negative, magnitude) = crate::bigint::BigInt::from_i64(n).to_bytes();
+                    let class = self.roles.get(Role::LargeIntegerClass);
+                    self.heap.allocate(
+                        class,
+                        space,
+                        Body::LargeInteger {
+                            negative,
+                            magnitude,
+                        },
+                    )
+                }
+            },
             HostValue::String(s) => {
                 let class = self.roles.get(Role::StringClass);
                 self.heap
                     .allocate(class, space, Body::String(s.as_bytes().to_vec()))
             }
-            HostValue::Ref(r) | HostValue::Expat(r) => alien(self, r),
+            HostValue::Ref(r) => {
+                if r > crate::host::HOST_GLOBAL {
+                    self.host_references.insert(r);
+                }
+                alien(self, r)
+            }
+            HostValue::Expat(r) => alien(self, r),
         }
     }
 

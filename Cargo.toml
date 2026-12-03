@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/eastasia-core",
     "crates/eastasia-host",
+    "crates/eastasia-mac",
     "crates/eastasia-native",
 ]
 
@@ -20,6 +21,7 @@ rust-version = "1.100"
 # into its workspace.
 [workspace.dependencies]
 eastasia-core = { path = "crates/eastasia-core" }
+eastasia-mac = { path = "crates/eastasia-mac" }
 eurasia-core = { path = "../eurasia-contract/crates/eurasia-core" }
 eurasia-snapshot = { path = "../eurasia-contract/crates/eurasia-snapshot" }
 

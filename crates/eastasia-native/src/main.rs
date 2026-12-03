@@ -29,6 +29,11 @@
 //! - `eastasia --census SNAPSHOT` counts the image's objects by class (and
 //!   their bytes, for byte objects), one class a line, sorted by name: what
 //!   an image holds beyond its methods, to see what a deployment took along.
+//! - `eastasia --app SNAPSHOT [ARGS...]` runs a snapshot as a Mac
+//!   application (FFI design, section 7): AppKit's events run between
+//!   turns, and methods Newspeak defines are called from them.
+//!   `eastasia --record LOG [...] --app SNAPSHOT [ARGS...]` records one; its
+//!   log replays headless, here or on Eurasia.
 //! - `eastasia --version`.
 //!
 //! With `EURASIA_GC_STRESS=n` in the environment the VM collects at the first
@@ -44,16 +49,25 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use eastasia_core::host::Host;
-use eastasia_core::replay::{Log, record_run, replay};
+use eastasia_core::host::{Host, HostCallbacks, HostError, HostOp, HostValue};
+use eastasia_core::replay::{Log, record_callback, record_resume, record_run, replay};
 use eastasia_core::{BYTECODE_VERSION, Completion, KERNEL_VERSION, Vm, VmError};
 use eurasia_snapshot::{FORMAT_VERSION, read_checkpoint, write_image};
 
-/// The command-line host: stdout, the system clocks, and the OS entropy
-/// source.
+/// The command-line host: stdout, the system clocks, the OS entropy
+/// source, and host objects that are Objective-C objects (the FFI design,
+/// `newspeak/EASTASIA_FFI_DESIGN_2026-12-02.md`), made on first use. Its
+/// state is the process's (the clock's start) and the thread's (the host
+/// objects), so that a callback from Objective-C into Newspeak during an
+/// operation can be given a host of its own. As an application (`app`) it
+/// does not block: the run loop waits for the VM's timers.
+#[derive(Clone, Copy)]
 struct CommandLineHost {
-    start: Instant,
+    app: bool,
 }
+
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Host for CommandLineHost {
     fn print(&mut self, text: &str) {
@@ -63,7 +77,7 @@ impl Host for CommandLineHost {
     }
 
     fn monotonic_nanos(&mut self) -> u64 {
-        u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
     fn utc_nanos(&mut self) -> i64 {
@@ -92,6 +106,28 @@ impl Host for CommandLineHost {
         std::env::consts::OS
     }
 
+    fn blocks(&self) -> bool {
+        !self.app
+    }
+
+    /// With `EASTASIA_FFI_KEEP` in the environment nothing is freed (a
+    /// diagnostic, and the negative control of the release checks).
+    fn released(&mut self, references: &[u32]) {
+        if std::env::var_os("EASTASIA_FFI_KEEP").is_none() {
+            eastasia_mac::released(references);
+        }
+    }
+
+    fn host_operation(
+        &mut self,
+        op: HostOp,
+        receiver: u32,
+        args: &[HostValue],
+        callbacks: &mut dyn HostCallbacks,
+    ) -> Result<HostValue, HostError> {
+        eastasia_mac::host_operation(op, receiver, args, callbacks)
+    }
+
     /// `saveImage:` writes the image to the file `name`, which `eurasia`
     /// can then continue (a checkpoint is restored into a new host).
     fn save_image(&mut self, name: &str, bytes: Vec<u8>) {
@@ -118,7 +154,7 @@ fn version() -> String {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: eastasia SNAPSHOT [ARGS...]\n       eastasia --record LOG [--checkpoint-every N] [--keep-checkpoints K] SNAPSHOT [ARGS...]\n       eastasia --replay LOG [CHECKPOINT]\n       eastasia --checkpoint LOG CHECKPOINT FILE\n       eastasia --methods SNAPSHOT\n       eastasia --census SNAPSHOT\n       eastasia --version"
+        "usage: eastasia [--app] SNAPSHOT [ARGS...]\n       eastasia --record LOG [--checkpoint-every N] [--keep-checkpoints K] [--app] SNAPSHOT [ARGS...]\n       eastasia --replay LOG [CHECKPOINT]\n       eastasia --checkpoint LOG CHECKPOINT FILE\n       eastasia --methods SNAPSHOT\n       eastasia --census SNAPSHOT\n       eastasia --version"
     );
     ExitCode::from(2)
 }
@@ -158,7 +194,7 @@ fn exit_status(outcome: Result<Completion, VmError>) -> ExitCode {
     match outcome {
         Ok(Completion::Returned(_)) => ExitCode::SUCCESS,
         Ok(Completion::Exited(code)) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
-        Ok(Completion::Waiting(_)) => unreachable!("this host blocks"),
+        Ok(Completion::Waiting(_)) => unreachable!("the application's loop waits"),
         Ok(Completion::Compiled(..)) => unreachable!("this host installs no code"),
         Err(e) => {
             eprintln!("eastasia: {e}");
@@ -248,13 +284,93 @@ fn gc_stress() -> Option<u64> {
 }
 
 fn new_host() -> CommandLineHost {
+    START.get_or_init(Instant::now);
+    eastasia_mac::set_nested_host(|| {
+        Box::new(CommandLineHost {
+            app: APP.load(std::sync::atomic::Ordering::Relaxed),
+        })
+    });
     CommandLineHost {
-        start: Instant::now(),
+        app: APP.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
+/// A run as an application: the VM, and the log when recording.
+struct App {
+    vm: Vm,
+    log: Option<Log>,
+}
+
+thread_local! {
+    static RUNNING: std::cell::RefCell<Option<App>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `vm` as a Mac application (FFI design, section 7): starts it, then
+/// between turns runs AppKit's events until the VM's next timer, resuming
+/// it then, or at once after a method Newspeak defined ran while the VM was
+/// idle. A run that returned goes on while a window is visible. Answers
+/// the outcome, and the log when recording.
+fn run_app(
+    vm: Vm,
+    log: Option<Log>,
+    restored: bool,
+    args: &[&str],
+) -> (Result<Completion, VmError>, Option<Log>) {
+    APP.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Err(e) = eastasia_mac::app::start() {
+        return (Err(VmError::Malformed(Box::leak(e.into_boxed_str()))), log);
+    }
+    let mut host = new_host();
+    RUNNING.set(Some(App { vm, log }));
+    eastasia_mac::set_idle_handler(Box::new(|expat, args| {
+        let mut host = new_host();
+        let result = RUNNING.with_borrow_mut(|r| match r.as_mut() {
+            Some(App { vm, log: Some(log) }) => record_callback(vm, &mut host, log, expat, args),
+            Some(App { vm, log: None }) => vm.callback(&mut host, expat, args),
+            None => Err(HostError::Dead),
+        });
+        eastasia_mac::app::wake();
+        result
+    }));
+    let with = |f: &mut dyn FnMut(&mut App) -> Result<Completion, VmError>| {
+        RUNNING.with_borrow_mut(|r| f(r.as_mut().expect("running")))
+    };
+    let mut outcome = with(&mut |a| match a.log.as_mut() {
+        Some(log) => record_run(&mut a.vm, &mut host, log, args),
+        None if restored => {
+            a.vm.restored_into_new_host();
+            a.vm.continue_run(&mut host)
+        }
+        None => a.vm.run(&mut host, args),
+    });
+    loop {
+        let deadline = match &outcome {
+            Ok(Completion::Waiting(nanos)) => {
+                let now = host.monotonic_nanos();
+                Some(Instant::now() + std::time::Duration::from_nanos(nanos.saturating_sub(now)))
+            }
+            Ok(Completion::Returned(_)) if eastasia_mac::app::has_visible_window() => None,
+            _ => break,
+        };
+        let woken = eastasia_mac::app::run_until(deadline);
+        if deadline.is_none() && !woken {
+            continue;
+        }
+        outcome = with(&mut |a| match a.log.as_mut() {
+            Some(log) => record_resume(&mut a.vm, &mut host, log),
+            None => a.vm.resume(&mut host),
+        });
+    }
+    let app = RUNNING.take().expect("running");
+    (outcome, app.log)
+}
+
 fn run(args: &[String]) -> Result<ExitCode, ExitCode> {
-    let path = &args[0];
+    let app = args.first().map(String::as_str) == Some("--app");
+    let args = if app { &args[1..] } else { args };
+    let Some(path) = args.first() else {
+        return Err(usage());
+    };
     let bytes = read(path)?;
     let (mut vm, restored) = load(path, &bytes)?;
     let stress = gc_stress();
@@ -270,12 +386,16 @@ fn run(args: &[String]) -> Result<ExitCode, ExitCode> {
             .ok()
             .and_then(|v| v.parse().ok()),
     );
+    let program_args: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    if app {
+        let (outcome, _) = run_app(vm, None, restored, &program_args);
+        return Ok(exit_status(outcome));
+    }
     let mut host = new_host();
     let outcome = if restored {
         vm.restored_into_new_host();
         vm.continue_run(&mut host)
     } else {
-        let program_args: Vec<&str> = args[1..].iter().map(String::as_str).collect();
         vm.run(&mut host, &program_args)
     };
     if stress.is_some() {
@@ -426,7 +546,13 @@ fn record(args: &[String]) -> Result<ExitCode, ExitCode> {
         };
         rest = &rest[2..];
     }
-    let path = &rest[0];
+    let app = rest.first().map(String::as_str) == Some("--app");
+    if app {
+        rest = &rest[1..];
+    }
+    let Some(path) = rest.first() else {
+        return Err(usage());
+    };
     let bytes = read(path)?;
     let (mut vm, restored) = load(path, &bytes)?;
     if restored {
@@ -451,7 +577,13 @@ fn record(args: &[String]) -> Result<ExitCode, ExitCode> {
         ..Log::default()
     };
     let program_args: Vec<&str> = rest[1..].iter().map(String::as_str).collect();
-    let outcome = record_run(&mut vm, &mut new_host(), &mut log, &program_args);
+    let outcome = if app {
+        let (outcome, recorded) = run_app(vm, Some(log), false, &program_args);
+        log = recorded.expect("the log");
+        outcome
+    } else {
+        record_run(&mut vm, &mut new_host(), &mut log, &program_args)
+    };
     if let Err(e) = std::fs::write(log_path, log.encode()) {
         eprintln!("eastasia: cannot write {log_path}: {e}");
         return Err(ExitCode::from(70));

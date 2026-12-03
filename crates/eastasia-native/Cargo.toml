@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 eastasia-core.workspace = true
+eastasia-mac.workspace = true
 eurasia-core.workspace = true
 eurasia-snapshot.workspace = true
 

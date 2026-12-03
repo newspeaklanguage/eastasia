@@ -1,0 +1,145 @@
+// Copyright (c) 2026-2027, Gilad Bracha. All rights reserved. Use of this source
+// code is governed by a BSD-style license that can be found in the LICENSE file.
+
+//! The parts of the Objective-C runtime, libffi and libSystem the FFI uses,
+//! declared by hand (design, section 8): a dozen functions are not worth a
+//! dependency.
+
+#![allow(non_camel_case_types, non_upper_case_globals, missing_docs)]
+
+use core::ffi::{c_char, c_int, c_void};
+
+/// An Objective-C object (or class): `id`.
+pub type Id = *mut c_void;
+/// A selector: `SEL`.
+pub type Sel = *const c_void;
+/// A method: `Method`.
+pub type Method = *const c_void;
+
+unsafe extern "C" {
+    pub fn objc_getClass(name: *const c_char) -> Id;
+    pub fn sel_registerName(name: *const c_char) -> Sel;
+    pub fn sel_getName(sel: Sel) -> *const c_char;
+    pub fn object_getClass(object: Id) -> Id;
+    pub fn class_getName(class: Id) -> *const c_char;
+    pub fn class_isMetaClass(class: Id) -> bool;
+    pub fn class_getInstanceMethod(class: Id, sel: Sel) -> Method;
+    pub fn class_respondsToSelector(class: Id, sel: Sel) -> bool;
+    pub fn method_getTypeEncoding(method: Method) -> *const c_char;
+    pub fn objc_retain(object: Id) -> Id;
+    pub fn objc_autorelease(object: Id) -> Id;
+    pub fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
+    pub fn objc_registerClassPair(class: Id);
+    pub fn class_getSuperclass(class: Id) -> Id;
+    pub fn class_replaceMethod(
+        class: Id,
+        sel: Sel,
+        imp: *const c_void,
+        types: *const c_char,
+    ) -> *const c_void;
+    pub fn objc_getProtocol(name: *const c_char) -> *mut c_void;
+    pub fn class_addProtocol(class: Id, protocol: *mut c_void) -> bool;
+    pub fn class_copyProtocolList(class: Id, count: *mut u32) -> *mut *mut c_void;
+    pub fn protocol_getMethodDescription(
+        protocol: *mut c_void,
+        sel: Sel,
+        required: bool,
+        instance: bool,
+    ) -> objc_method_description;
+    pub fn objc_release(object: Id);
+    pub fn objc_autoreleasePoolPush() -> *mut c_void;
+    pub fn objc_autoreleasePoolPop(pool: *mut c_void);
+    /// Never called by this signature: its address is cast to the
+    /// signature of each send (on arm64 one entry serves every result).
+    pub fn objc_msgSend();
+
+    pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    pub fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    pub fn dlerror() -> *const c_char;
+    pub fn calloc(count: usize, size: usize) -> *mut c_void;
+    pub fn free(p: *mut c_void);
+}
+
+/// `RTLD_LAZY` on macOS.
+pub const RTLD_LAZY: c_int = 1;
+/// `RTLD_GLOBAL` on macOS.
+pub const RTLD_GLOBAL: c_int = 8;
+
+/// `struct objc_method_description`.
+#[repr(C)]
+pub struct objc_method_description {
+    pub name: Sel,
+    pub types: *const c_char,
+}
+
+/// `RTLD_DEFAULT` on macOS.
+pub const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+
+/// libffi's `ffi_type`.
+#[repr(C)]
+pub struct ffi_type {
+    pub size: usize,
+    pub alignment: u16,
+    pub type_: u16,
+    pub elements: *mut *mut ffi_type,
+}
+
+/// libffi's `ffi_cif` on Apple's arm64 (`FFI_EXTRA_CIF_FIELDS` is
+/// `aarch64_nfixedargs`).
+#[repr(C)]
+pub struct ffi_cif {
+    pub abi: u32,
+    pub nargs: u32,
+    pub arg_types: *mut *mut ffi_type,
+    pub rtype: *mut ffi_type,
+    pub bytes: u32,
+    pub flags: u32,
+    pub nfixedargs: u32,
+}
+
+/// `FFI_DEFAULT_ABI` (`FFI_SYSV`) on arm64.
+pub const FFI_DEFAULT_ABI: u32 = 1;
+/// `FFI_TYPE_STRUCT`.
+pub const FFI_TYPE_STRUCT: u16 = 13;
+/// `FFI_OK`.
+pub const FFI_OK: c_int = 0;
+
+unsafe extern "C" {
+    pub static mut ffi_type_void: ffi_type;
+    pub static mut ffi_type_uint8: ffi_type;
+    pub static mut ffi_type_sint8: ffi_type;
+    pub static mut ffi_type_uint16: ffi_type;
+    pub static mut ffi_type_sint16: ffi_type;
+    pub static mut ffi_type_uint32: ffi_type;
+    pub static mut ffi_type_sint32: ffi_type;
+    pub static mut ffi_type_uint64: ffi_type;
+    pub static mut ffi_type_sint64: ffi_type;
+    pub static mut ffi_type_float: ffi_type;
+    pub static mut ffi_type_double: ffi_type;
+    pub static mut ffi_type_pointer: ffi_type;
+
+    pub fn ffi_prep_cif(
+        cif: *mut ffi_cif,
+        abi: u32,
+        nargs: u32,
+        rtype: *mut ffi_type,
+        atypes: *mut *mut ffi_type,
+    ) -> c_int;
+
+    /// `src/try.m`: a libffi closure calling `fun` with `user`; its code
+    /// address, or NULL.
+    pub fn eastasia_closure(
+        cif: *mut ffi_cif,
+        fun: unsafe extern "C" fn(*mut ffi_cif, *mut c_void, *mut *mut c_void, *mut c_void),
+        user: *mut c_void,
+    ) -> *const c_void;
+
+    /// `src/try.m`: `ffi_call` inside `@try`; NULL, or a description of
+    /// the exception to free.
+    pub fn eastasia_ffi_call(
+        cif: *mut ffi_cif,
+        function: unsafe extern "C" fn(),
+        rvalue: *mut c_void,
+        avalue: *mut *mut c_void,
+    ) -> *mut c_char;
+}
