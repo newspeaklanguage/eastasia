@@ -14,11 +14,13 @@
 # presenters headless on both VMs (EastasiaSceneLayoutProbeApp,
 # EastasiaHopscotchProbeApp, EastasiaHopscotchInteractionProbeApp,
 # EastasiaHopscotchScrollProbeApp, EastasiaHopscotchShellProbeApp,
-# EastasiaHopscotchTilingProbeApp, EastasiaHopscotchTextProbeApp), and in
-# native windows (EastasiaHopscotchWindowProbeApp,
-# EastasiaHopscotchInteractionWindowProbeApp,
+# EastasiaHopscotchTilingProbeApp, EastasiaHopscotchTextProbeApp,
+# EastasiaTodoMVCProbeApp), and in native windows
+# (EastasiaHopscotchWindowProbeApp, EastasiaHopscotchInteractionWindowProbeApp,
 # EastasiaHopscotchScrollWindowProbeApp, EastasiaHopscotchShellWindowProbeApp,
-# EastasiaHopscotchTilingWindowProbeApp, EastasiaHopscotchTextWindowProbeApp). Builds the packager as
+# EastasiaHopscotchTilingWindowProbeApp, EastasiaHopscotchTextWindowProbeApp,
+# EastasiaTodoMVCWindowProbeApp, which leaves target/scene/todomvc.png).
+# scripts/todomvc.sh runs TodoMVC natively, to use by hand. Builds the packager as
 # scripts/ffi.sh does, if it is not built.
 set -eu
 cd "$(dirname "$0")/.."
@@ -110,7 +112,7 @@ package EastasiaSceneTreeSpeedProbeApp.ns speed "$NEWSPEAK/SceneTree.ns" "$NEWSP
 EASTASIA_JIT=0 within 120 "$EA" --app "$OUT/speed.eus" > "$OUT/speed.txt" 2>&1 || true
 cat "$OUT/speed.txt"
 tail -1 "$OUT/speed.txt" | grep -qx done || { echo "the speed probe failed"; exit 1; }
-echo "== the Hopscotch fork: SceneLayout and HopscotchForScenes, headless (steps 1 to 5)"
+echo "== the Hopscotch fork: SceneLayout and HopscotchForScenes, headless (steps 1 to 6)"
 package EastasiaSceneLayoutProbeApp.ns layout "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns"
 package EastasiaHopscotchProbeApp.ns hopscotch "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
 package EastasiaHopscotchInteractionProbeApp.ns interaction "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
@@ -118,7 +120,8 @@ package EastasiaHopscotchScrollProbeApp.ns scroll "$NEWSPEAK/SceneTree.ns" "$NEW
 package EastasiaHopscotchShellProbeApp.ns shell "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
 package EastasiaHopscotchTilingProbeApp.ns tiling "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
 package EastasiaHopscotchTextProbeApp.ns text "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-for app in layout hopscotch interaction scroll shell tiling text; do
+package EastasiaTodoMVCProbeApp.ns todo "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns" "$NEWSPEAK/TodoMVC.ns"
+for app in layout hopscotch interaction scroll shell tiling text todo; do
   EASTASIA_JIT=0 "$EA" "$OUT/$app.eus" > "$OUT/$app.txt" 2>&1 || true
   EASTASIA_JIT=1 EASTASIA_JIT_WAIT=1 "$EA" "$OUT/$app.eus" > "$OUT/$app-compiled.txt" 2>&1 || true
   "$EU" "$OUT/$app.eus" > "$OUT/$app-eurasia.txt" 2>&1 || true
@@ -127,14 +130,15 @@ for app in layout hopscotch interaction scroll shell tiling text; do
     tail -1 "$OUT/$f.txt" | grep -qx done || { cat "$OUT/$f.txt"; echo "the $app probe failed ($f)"; exit 1; }
   done
 done
-echo "== the Hopscotch fork in native windows (steps 1 to 5)"
+echo "== the Hopscotch fork in native windows (steps 1 to 6)"
 package EastasiaHopscotchWindowProbeApp.ns hopscotch-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
 package EastasiaHopscotchInteractionWindowProbeApp.ns interaction-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
 package EastasiaHopscotchScrollWindowProbeApp.ns scroll-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
 package EastasiaHopscotchShellWindowProbeApp.ns shell-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
 package EastasiaHopscotchTilingWindowProbeApp.ns tiling-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
 package EastasiaHopscotchTextWindowProbeApp.ns text-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-for app in hopscotch-window interaction-window scroll-window shell-window tiling-window text-window; do
+package EastasiaTodoMVCWindowProbeApp.ns todo-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns" "$NEWSPEAK/TodoMVC.ns"
+for app in hopscotch-window interaction-window scroll-window shell-window tiling-window text-window todo-window; do
   EASTASIA_JIT=0 within 60 "$EA" --app "$OUT/$app.eus" > "$OUT/$app.txt" 2>&1 || true
   EASTASIA_JIT=1 EASTASIA_JIT_WAIT=1 within 60 "$EA" --app "$OUT/$app.eus" > "$OUT/$app-compiled.txt" 2>&1 || true
   cat "$OUT/$app.txt"
@@ -144,4 +148,4 @@ for app in hopscotch-window interaction-window scroll-window shell-window tiling
     ! grep -q "failed:" "$OUT/$f.txt" || { cat "$OUT/$f.txt"; echo "a callback failed in the $app probe ($f)"; exit 1; }
   done
 done
-echo "The scene tree: the model's checks ok on Eastasia (interpreted and compiled) and on Eurasia; drawn by CoreGraphics and CoreText, its pixels ok, interpreted and compiled; AppKit's events reach its nodes; changes redraw only what they damaged; the recordings replay on both VMs. The Hopscotch fork lays out and shows presenters, its buttons, links, checkboxes, keyed reconciliation and native menus work, it scrolls, with lazy columns of 10000 rows, its windows navigate, resize and come several at a time, a window divides into tiles, and text fields take typing and input methods, headless on both VMs and in native windows."
+echo "The scene tree: the model's checks ok on Eastasia (interpreted and compiled) and on Eurasia; drawn by CoreGraphics and CoreText, its pixels ok, interpreted and compiled; AppKit's events reach its nodes; changes redraw only what they damaged; the recordings replay on both VMs. The Hopscotch fork lays out and shows presenters, its buttons, links, checkboxes, keyed reconciliation and native menus work, it scrolls, with lazy columns of 10000 rows, its windows navigate, resize and come several at a time, a window divides into tiles, text fields take typing and input methods, and TodoMVC runs on it unchanged, headless on both VMs and in native windows."
