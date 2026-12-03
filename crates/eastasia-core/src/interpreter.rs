@@ -2397,6 +2397,54 @@ impl Vm {
         self.jit_reload_target(index);
     }
 
+    /// Whether SmallInteger's `+`, `-` and `*` of a Float (`opcode` 176,
+    /// 177, 178) are what the kernel makes them: the native sends the
+    /// Float `selector`, which is `^x asFloat op self` and nothing else,
+    /// where `asFloat` of a SmallInteger and `op` of a Float are the
+    /// natives, and the VM has the selector as a symbol already (the
+    /// native's first send of it makes the symbol, an object the heap
+    /// keeps). Compiled code then does the same in line
+    /// ([`crate::jit::Action::SmallFloat`]); it relies on SmallInteger's
+    /// lineage and Float's.
+    fn float_from_integer(&self, opcode: u8, selector: &'static str, operation: Native) -> bool {
+        if !self.symbols.contains_key(selector) {
+            return false;
+        }
+        let selector = selector.as_bytes();
+        let found = |class: Role, selector: &[u8]| {
+            let method = self
+                .lookup_ordinary(self.roles.get(class), selector)
+                .ok()??;
+            self.heap.method(method)
+        };
+        let native = |class: Role, selector: &[u8], native: Native| {
+            found(class, selector).is_some_and(|m| {
+                let header = m.header();
+                header.kind == MethodKind::Native && Native::from_id(header.native) == Some(native)
+            })
+        };
+        let common: &[u8] = match opcode {
+            176 => b"+",
+            177 => b"-",
+            _ => b"*",
+        };
+        let Some(method) = found(Role::FloatClass, selector) else {
+            return false;
+        };
+        let first = self
+            .heap
+            .array_elements(method.literals())
+            .and_then(|literals| literals.first().copied())
+            .and_then(|v| self.heap.string_bytes(v));
+        // The parameter (the last, numbered 1), `asFloat` (the first literal) sent to it, the
+        // receiver, the common send, and the answer.
+        method.header().kind == MethodKind::Ordinary
+            && method.bytecode()[..] == [113, 64, op::PUSH_SELF, opcode, op::RETURN_TOP]
+            && first == Some(&b"asFloat"[..])
+            && native(Role::SmallIntegerClass, b"asFloat", Native::NumberAsFloat)
+            && native(Role::FloatClass, common, operation)
+    }
+
     /// The send sites of the code `index` (of `len` bytes), from what the
     /// interpreter learned at them; the lineages they rely on, with
     /// SmallInteger's and Float's; and the ordinary methods their cases
@@ -2442,6 +2490,27 @@ impl Vm {
                 Native::FloatDivide => Arithmetic::Divide,
                 _ => return None,
             })
+        };
+        // SmallInteger's `+`, `-` and `*` of a Float.
+        let mixed = {
+            use crate::jit::Arithmetic;
+            [
+                (
+                    Native::IntegerAdd,
+                    Arithmetic::Add,
+                    self.float_from_integer(176, "addFromInteger:", Native::FloatAdd),
+                ),
+                (
+                    Native::IntegerSubtract,
+                    Arithmetic::Subtract,
+                    self.float_from_integer(177, "subtractFromInteger:", Native::FloatSubtract),
+                ),
+                (
+                    Native::IntegerMultiply,
+                    Arithmetic::Multiply,
+                    self.float_from_integer(178, "multiplyFromInteger:", Native::FloatMultiply),
+                ),
+            ]
         };
         let mut sites = Vec::new();
         let mut deps = alloc::vec![small_lineage, float_lineage];
@@ -2582,7 +2651,12 @@ impl Vm {
                             Some(Native::IntegerBitAnd) => Some(Action::BitAnd),
                             Some(Native::IntegerBitOr) => Some(Action::BitOr),
                             Some(Native::IntegerBitXor) => Some(Action::BitXor),
-                            _ => comparison(native).map(Action::SmallCompare),
+                            _ => comparison(native).map(Action::SmallCompare).or_else(|| {
+                                mixed
+                                    .iter()
+                                    .find(|m| Some(m.0) == native && m.2)
+                                    .map(|m| Action::SmallFloat(m.1))
+                            }),
                         },
                         _ => None,
                     };

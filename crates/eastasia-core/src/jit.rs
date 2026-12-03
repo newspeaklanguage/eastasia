@@ -761,6 +761,12 @@ pub enum Action {
     Float(Arithmetic),
     /// The native `asFloat` of a SmallInteger: a fresh Float.
     AsFloat,
+    /// The native `+`, `-` or `*` of a SmallInteger with a Float, where
+    /// the kernel's are as they were made: the native sends the Float
+    /// `addFromInteger:` and the like, which answers the SmallInteger
+    /// `asFloat`, then that with the Float. Two fresh Floats, as there,
+    /// and a frame's serial number taken.
+    SmallFloat(Arithmetic),
     /// A comparison native of a SmallInteger with another, at a send
     /// that is not one of the instructions for arithmetic (a send to
     /// the frame's receiver, in a method of the kernel's).
@@ -3667,6 +3673,41 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let fresh = self.float(v, slow);
                 self.answer(fresh)
             }
+            Action::SmallFloat(operation) => {
+                if n != 1 || header.is_some() {
+                    return None;
+                }
+                let other = self.operand(d - 1)?;
+                let tag = self.b.ins().band_imm_u(other, 1);
+                self.guard(tag, slow);
+                let its = self.b.ins().load(I64, f, other, o.header);
+                let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
+                let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
+                self.guard(float, slow);
+                // Room for both Floats before either is made.
+                let first = self.reg(REGS_FLOAT_HEADER);
+                self.guard(first, slow);
+                let bytes = self.b.ins().iconst(I64, 2 * 24);
+                self.reserve(bytes, 2, slow);
+                // The method's frame is not pushed; it takes its serial
+                // number all the same.
+                let serials = self.reg(REGS_SERIAL);
+                let serial = self.b.ins().load(I64, f, serials, 0);
+                let after = self.b.ins().iadd_imm_s(serial, 1);
+                self.b.ins().store(f, after, serials, 0);
+                let integer = self.b.ins().sshr_imm_u(key, 1);
+                let x = self.b.ins().fcvt_from_sint(ir::types::F64, integer);
+                self.fresh_float(x);
+                let y = self.b.ins().load(ir::types::F64, f, other, o.slots);
+                let v = match operation {
+                    Arithmetic::Add => self.b.ins().fadd(x, y),
+                    Arithmetic::Subtract => self.b.ins().fsub(x, y),
+                    Arithmetic::Multiply => self.b.ins().fmul(x, y),
+                    Arithmetic::Divide => return None,
+                };
+                let fresh = self.fresh_float(v);
+                self.answer(fresh)
+            }
             Action::SmallCompare(comparison) => {
                 // Of two SmallIntegers, whose tags are zero: as they
                 // are, signed.
@@ -4015,12 +4056,20 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// A fresh Float of the value given, NaN made canonical; to `slow`,
     /// nothing done, if one cannot be made here.
     fn float(&mut self, v: ir::Value, slow: ir::Block) -> ir::Value {
-        let o = self.u.object;
-        let f = Self::flags();
         let first = self.reg(REGS_FLOAT_HEADER);
         self.guard(first, slow);
         let bytes = self.b.ins().iconst(I64, 24);
         self.reserve(bytes, 1, slow);
+        self.fresh_float(v)
+    }
+
+    /// A fresh Float of the value given, NaN made canonical, where there
+    /// is room for it ([`Emitter::reserve`]) and Float's header is known.
+    fn fresh_float(&mut self, v: ir::Value) -> ir::Value {
+        let o = self.u.object;
+        let f = Self::flags();
+        let first = self.reg(REGS_FLOAT_HEADER);
+        let bytes = self.b.ins().iconst(I64, 24);
         let fresh = self.take(bytes);
         self.b.ins().store(f, first, fresh, o.header);
         let zero = self.b.ins().iconst(I64, 0);
