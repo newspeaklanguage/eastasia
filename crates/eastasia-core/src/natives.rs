@@ -217,6 +217,7 @@ natives! {
     VmLineage = 178 / 0: "`vm lineage`: a copy of the id of the incarnation that saved the image this one started from, or nil (an image from genesis).",
     VmGenesisImage = 180 / 3: "`genesisImageFrom: root replacing: pairs keepingSources: keep`: a genesis image of what `root` reaches, as a ByteArray: `root` is its entry (role 32); a reference to the first object of each pair in the flat Array `pairs` is written as the second; no message loop, platform template, restore handler or incarnation; without `keep` (true), no method or class-header sources. The running program is not disturbed (EURASIA_BUILD_AND_DEPLOY_DESIGN_2026-11-21.md, section 4.3).",
     VmDeliverImage = 181 / 2: "`deliverImage: bytes named: name`: hands a genesis image (a ByteArray) to the host to keep as `name` (a String); the web page runs genesis on it and keeps the base image with its saved images; a host without that keeps nothing. Answers the receiver (build and deploy design, section 2.5).",
+    VmReleaseExpat = 182 / 1: "`vm releaseExpat: object`: the host can no longer reach `object` through its expat (FFI design; expat lifetime design, section 3.3): a call through it from then on fails in the host, and the expat no longer keeps `object` alive. Its number is not reused. Answers whether `object` was an expat of the running actor.",
     VmSaveImage = 179 / 1: "`saveImage: name`: a checkpoint at the next safepoint with no host operation under way, handed to the host to save under `name` (a String); the restore handler (role 40) is then sent `imageSaved`, in a turn of its own. Answers the receiver.",
     ClosureIn = 173 / 4: "`newClosureIn: activation initialBCI: bci numArgs: n numCopied: c`, for the Simulator (psoup's primitive 69): a closure defined by the activation, its body at bytecode position `bci` (from 1), with `c` copied values, nil until set.",
     VmSpawn = 139 / 1: "`vm spawn: mixin`: a new actor running a clone of the platform template, with the mixin applied to Object (role 37) in its heap, enclosing object nil; answers a far reference to the new class (`actor-semantics.tex`, eq. `create-actor`).",
@@ -688,6 +689,9 @@ pub enum Outcome {
     /// `vm allInstancesOf:`: the interpreter walks from the roots and
     /// answers them.
     AllInstances(Value),
+    /// Release the argument's expat (`vm releaseExpat:`), answering
+    /// whether there was one.
+    ReleaseExpat(Value),
     /// `vm commit:`: the interpreter applies the change set.
     Commit(Value),
     /// `vm mixinApplicationsOf:` (by mixin) or `vm subclassesOf:`: the
@@ -2032,6 +2036,7 @@ pub fn invoke(
             None => Outcome::Fail(Reason::WrongKind(1)),
         },
         Native::VmAllInstancesOf => Outcome::AllInstances(arg(0)),
+        Native::VmReleaseExpat => Outcome::ReleaseExpat(arg(0)),
         Native::ClosureIn => {
             if ctx.heap.activation(arg(0)).is_none() {
                 return Outcome::Fail(Reason::WrongKind(1));

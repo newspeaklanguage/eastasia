@@ -558,9 +558,16 @@ pub struct Vm {
     /// The running actor.
     current: usize,
     /// Expats (operation list, section 10): closures the host may call, with
-    /// their owning actors; a host function names one by its index. The
-    /// table only grows, as psoup's does; expat lifetime is open.
+    /// their owning actors; a host function names one by its index. A
+    /// released expat (`vm releaseExpat:`) is a tombstone, nil owned by
+    /// [`RELEASED_EXPAT`], and its number is never reused while the host
+    /// may still name it (`EURASIA_EXPAT_LIFETIME_DESIGN_2026-12-02.md`,
+    /// section 3), as on Eurasia.
     expats: Vec<(Value, u32)>,
+    /// Each live expat's number, by its object (bits) and owner, so that an
+    /// object crossing again crosses as the same expat (section 3.2).
+    /// Rebuilt whenever objects move ([`Vm::rebuild_expat_index`]).
+    expat_index: alloc::collections::BTreeMap<(u64, u32), u32>,
     /// Callbacks now running, nested.
     callback_depth: usize,
     /// Whether the innermost callback runs with no turn under it (see
@@ -762,6 +769,7 @@ impl Vm {
             actors: Vec::new(),
             current: 0,
             expats: Vec::new(),
+            expat_index: alloc::collections::BTreeMap::new(),
             callback_depth: 0,
             callback_idle: false,
             program_version: 0,
@@ -1357,6 +1365,7 @@ impl Vm {
         for e in &mut self.expats {
             e.0 = fwd.forward(e.0);
         }
+        self.rebuild_expat_index();
         for a in &mut self.actors {
             a.message_loop = fwd.forward(a.message_loop);
             for v in a.mailbox.iter_mut() {
@@ -1701,6 +1710,7 @@ impl Vm {
             .collect();
         vm.current = state.current as usize;
         vm.expats = state.expats;
+        vm.rebuild_expat_index();
         // The VM's selector names are static strings; a restored VM's are
         // the checkpoint's, kept for its life.
         vm.symbols = state
@@ -4690,6 +4700,14 @@ impl Vm {
             // #signal; its answer is the send's answer.
             Outcome::Fail(reason) => self.native_failure(native, receiver, args, reason, host),
             Outcome::Exit(code) => Ok(Some(Completion::Exited(code))),
+            Outcome::ReleaseExpat(object) => {
+                let released = self.release_expat(object);
+                let answer = self
+                    .roles
+                    .get(if released { Role::True } else { Role::False });
+                self.stack.push(answer);
+                Ok(None)
+            }
             Outcome::Frame(_) => unreachable!("frame natives are resolved above"),
             Outcome::ActivateReceiver => unreachable!("closure activation is handled above"),
             Outcome::Spawn(mixin) => {
@@ -6155,6 +6173,7 @@ impl Vm {
             for e in &mut self.expats {
                 e.0 = forward(e.0);
             }
+            self.rebuild_expat_index();
             for v in self.symbols.values_mut() {
                 *v = forward(*v);
             }
@@ -6263,8 +6282,13 @@ impl Vm {
                 }
             }
             Some(Format::Closure) => {
+                let owner = self.current as u32;
+                if let Some(&id) = self.expat_index.get(&(v.to_bits(), owner)) {
+                    return Ok(HostValue::Expat(id));
+                }
                 let id = self.expats.len() as u32;
-                self.expats.push((v, self.current as u32));
+                self.expats.push((v, owner));
+                self.expat_index.insert((v.to_bits(), owner), id);
                 Ok(HostValue::Expat(id))
             }
             Some(Format::LargeInteger) => {
@@ -7523,6 +7547,42 @@ impl Vm {
     }
 }
 
+/// The owner of a released expat's tombstone (`vm releaseExpat:`): no
+/// actor, so a call through it answers [`HostError::Dead`].
+pub const RELEASED_EXPAT: u32 = u32::MAX;
+
+impl Vm {
+    /// Rebuilds [`Vm::expat_index`] from the table, after objects moved.
+    fn rebuild_expat_index(&mut self) {
+        self.expat_index = self
+            .expats
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, owner))| owner != RELEASED_EXPAT)
+            .map(|(i, &(v, owner))| ((v.to_bits(), owner), i as u32))
+            .collect();
+    }
+
+    /// `vm releaseExpat: object`: makes the running actor's expat for
+    /// `object` a tombstone, so that the host can no longer reach `object`
+    /// through it and it no longer keeps `object` alive. Its number is not
+    /// reused: the host may still hold code that names it, and a call
+    /// through that must fail ([`HostError::Dead`]), not run another
+    /// object (expat lifetime design, section 3.1). Answers whether there
+    /// was such an expat.
+    fn release_expat(&mut self, object: Value) -> bool {
+        let Some(id) = self
+            .expat_index
+            .remove(&(object.to_bits(), self.current as u32))
+        else {
+            return false;
+        };
+        let nil = self.nil();
+        self.expats[id as usize] = (nil, RELEASED_EXPAT);
+        true
+    }
+}
+
 impl HostCallbacks for Vm {
     /// A callback (design doc section 4). With a turn on the stack it is a
     /// sub-step of that turn, which only the expat's owning actor may run:
@@ -7536,7 +7596,11 @@ impl HostCallbacks for Vm {
         expat: u32,
         args: &[HostValue],
     ) -> Result<HostValue, HostError> {
-        let Some(&(closure, owner)) = self.expats.get(expat as usize) else {
+        let Some(&(closure, owner)) = self
+            .expats
+            .get(expat as usize)
+            .filter(|&&(_, owner)| owner != RELEASED_EXPAT)
+        else {
             return Err(HostError::Dead);
         };
         if self.callback_depth >= MAX_CALLBACK_NESTING {
