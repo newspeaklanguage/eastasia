@@ -114,6 +114,12 @@ fn family(selector: &str) -> Family {
     }
 }
 
+/// Why an argument that is the undefined Alien is refused: it is what
+/// `global at:` answers for a name it does not know, as for a framework's
+/// constant whose BridgeSupport is not loaded. Passed on as nil it was a
+/// crash in the framework rather than an error at the call.
+const UNDEFINED_ARGUMENT: &str = "undefined is passed where an object or a pointer is needed: a name that is not defined? (frameworks other than CoreFoundation and Foundation, AppKit's included, need global framework: first)";
+
 fn raised<T>(text: impl Into<String>) -> Result<T, HostError> {
     Err(HostError::Raised(text.into()))
 }
@@ -408,7 +414,8 @@ impl ObjcHost {
                     let name = key(args, 1)?;
                     let library = match args.get(2) {
                         Some(HostValue::String(s)) => Some(s.clone()),
-                        Some(HostValue::Null | HostValue::Undefined) | None => None,
+                        Some(HostValue::Null) | None => None,
+                        Some(HostValue::Undefined) => return raised(UNDEFINED_ARGUMENT),
                         _ => return raised("a library is named by its path, or nil"),
                     };
                     let encoding = key(args, 3)?;
@@ -1793,7 +1800,11 @@ impl ObjcHost {
                 Type::Double => (p as *mut f64).write_unaligned(float(v)?),
                 Type::Object | Type::Class | Type::Block => {
                     let o: Id = match v {
-                        HostValue::Null | HostValue::Undefined => core::ptr::null_mut(),
+                        HostValue::Null => core::ptr::null_mut(),
+                        // Not nil: undefined is a name that is not defined,
+                        // and nil where an object is needed can stop the
+                        // process in a framework (CFEqual(NULL) halts).
+                        HostValue::Undefined => return raised(UNDEFINED_ARGUMENT),
                         HostValue::Ref(r) => match self.table.get(*r as usize) {
                             Some(Entry::Object(o)) => *o,
                             // A CoreFoundation object, by its pointer.
@@ -1839,7 +1850,8 @@ impl ObjcHost {
                 }
                 Type::Pointer(pointee) => {
                     let address: usize = match v {
-                        HostValue::Null | HostValue::Undefined => 0,
+                        HostValue::Null => 0,
+                        HostValue::Undefined => return raised(UNDEFINED_ARGUMENT),
                         HostValue::Ref(r) => match self.table.get(*r as usize) {
                             Some(Entry::Pointer { address, .. }) => *address,
                             Some(Entry::Object(o)) => *o as usize,
