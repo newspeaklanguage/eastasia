@@ -305,11 +305,12 @@ thread_local! {
     static RUNNING: std::cell::RefCell<Option<App>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Runs `vm` as a Mac application (FFI design, section 7): starts it, then
-/// between turns runs AppKit's events until the VM's next timer, resuming
-/// it then, or at once after a method Newspeak defined ran while the VM was
-/// idle. A run that returned goes on while a window is visible. Answers
-/// the outcome, and the log when recording.
+/// Runs `vm` as a Mac application (FFI design, sections 7 and 11.1):
+/// starts it, then lets AppKit run, resuming the VM when its next timer is
+/// due and at once after a method Newspeak defined ran while the VM was
+/// idle. A run that returned goes on while a window is visible; one that
+/// exited or failed ends the application. Answers the last outcome, and the
+/// log when recording.
 fn run_app(
     vm: Vm,
     log: Option<Log>,
@@ -320,7 +321,6 @@ fn run_app(
     if let Err(e) = eastasia_mac::app::start() {
         return (Err(VmError::Malformed(Box::leak(e.into_boxed_str()))), log);
     }
-    let mut host = new_host();
     RUNNING.set(Some(App { vm, log }));
     eastasia_mac::set_idle_handler(Box::new(|expat, args| {
         let mut host = new_host();
@@ -332,37 +332,67 @@ fn run_app(
         eastasia_mac::app::wake();
         result
     }));
-    let with = |f: &mut dyn FnMut(&mut App) -> Result<Completion, VmError>| {
-        RUNNING.with_borrow_mut(|r| f(r.as_mut().expect("running")))
-    };
-    let mut outcome = with(&mut |a| match a.log.as_mut() {
-        Some(log) => record_run(&mut a.vm, &mut host, log, args),
-        None if restored => {
-            a.vm.restored_into_new_host();
-            a.vm.continue_run(&mut host)
-        }
-        None => a.vm.run(&mut host, args),
-    });
-    loop {
-        let deadline = match &outcome {
-            Ok(Completion::Waiting(nanos)) => {
-                let now = host.monotonic_nanos();
-                Some(Instant::now() + std::time::Duration::from_nanos(nanos.saturating_sub(now)))
+    let outcome = RUNNING.with_borrow_mut(|r| {
+        let a = r.as_mut().expect("running");
+        let mut host = new_host();
+        match a.log.as_mut() {
+            Some(log) => record_run(&mut a.vm, &mut host, log, args),
+            None if restored => {
+                a.vm.restored_into_new_host();
+                a.vm.continue_run(&mut host)
             }
-            Ok(Completion::Returned(_)) if eastasia_mac::app::has_visible_window() => None,
-            _ => break,
-        };
-        let woken = eastasia_mac::app::run_until(deadline);
-        if deadline.is_none() && !woken {
-            continue;
+            None => a.vm.run(&mut host, args),
         }
-        outcome = with(&mut |a| match a.log.as_mut() {
-            Some(log) => record_resume(&mut a.vm, &mut host, log),
-            None => a.vm.resume(&mut host),
-        });
-    }
+    });
+    let first = next_after(outcome);
+    eastasia_mac::app::run(
+        first,
+        Box::new(|| {
+            let outcome = RUNNING.with_borrow_mut(|r| {
+                let a = r.as_mut().expect("running");
+                let mut host = new_host();
+                match a.log.as_mut() {
+                    Some(log) => record_resume(&mut a.vm, &mut host, log),
+                    None => a.vm.resume(&mut host),
+                }
+            });
+            next_after(outcome)
+        }),
+    );
     let app = RUNNING.take().expect("running");
+    let last = LAST.take().expect("an outcome");
+    // Quit ends the run as `vm exit: 0` does (FFI design, section 11.3).
+    let outcome = if eastasia_mac::app::quit_chosen() {
+        Ok(Completion::Exited(0))
+    } else {
+        last
+    };
     (outcome, app.log)
+}
+
+thread_local! {
+    /// The application's last outcome.
+    static LAST: std::cell::RefCell<Option<Result<Completion, VmError>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What the application does after the VM ran: wait for its next timer;
+/// for events alone when it returned and a window is visible; else stop.
+fn next_after(outcome: Result<Completion, VmError>) -> eastasia_mac::app::Next {
+    use eastasia_mac::app::Next;
+    let next = match &outcome {
+        Ok(Completion::Waiting(nanos)) => {
+            let now = u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos())
+                .unwrap_or(u64::MAX);
+            Next::Wait(Some(
+                Instant::now() + std::time::Duration::from_nanos(nanos.saturating_sub(now)),
+            ))
+        }
+        Ok(Completion::Returned(_)) if eastasia_mac::app::has_visible_window() => Next::Wait(None),
+        _ => Next::Stop,
+    };
+    LAST.set(Some(outcome));
+    next
 }
 
 fn run(args: &[String]) -> Result<ExitCode, ExitCode> {

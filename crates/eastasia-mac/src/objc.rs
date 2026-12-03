@@ -1355,6 +1355,9 @@ impl ObjcHost {
         args: &[HostValue],
         raw: bool,
     ) -> Result<Box<Pending>, HostError> {
+        if name == "setActivationPolicy:" {
+            POLICY_CHOSEN.set(true);
+        }
         // SAFETY: a live object.
         let class = unsafe { object_getClass(o) } as usize;
         let cached = self
@@ -2296,6 +2299,16 @@ pub fn host_operation(
     result
 }
 
+thread_local! {
+    static POLICY_CHOSEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the program sent `setActivationPolicy:` (to anything): then the
+/// host leaves the policy to it (FFI design, section 11.3).
+pub fn activation_policy_chosen() -> bool {
+    POLICY_CHOSEN.get()
+}
+
 /// Frees what the VM released ([`ObjcHost::released`]) in the thread's
 /// host.
 pub fn released(references: &[u32]) {
@@ -2388,7 +2401,8 @@ unsafe fn run_imp(imp: &Imp, ret: *mut c_void, args: *mut *mut c_void) -> Result
         })
     };
     if std::thread::current().id() != imp.thread {
-        return raised("called on a thread that does not run the VM");
+        // SAFETY: as for this function.
+        return unsafe { move_to_main(imp, args) };
     }
     let mut values = Vec::with_capacity(imp.params.len());
     state(&mut |h| {
@@ -2421,6 +2435,148 @@ unsafe fn run_imp(imp: &Imp, ret: *mut c_void, args: *mut *mut c_void) -> Result
         keep.autorelease();
         Ok(())
     })
+}
+
+/// A call of a method, block or callback Newspeak defined, made on another
+/// thread than the VM's and moved to the VM's (FFI design, section 11.2):
+/// its arguments as they were, objects retained and C strings copied, to be
+/// marshalled there.
+struct Moved {
+    imp: &'static Imp,
+    receiver: Option<Id>,
+    values: Vec<Vec<u64>>,
+    retained: Vec<Id>,
+    #[allow(dead_code)]
+    strings: Vec<CString>,
+}
+
+// SAFETY: what it holds is retained or owned, and read on the main thread
+// only.
+unsafe impl Send for Moved {}
+
+thread_local! {
+    /// Calls moved from other threads, in the order they arrived, to run
+    /// when the VM is idle ([`run_moved`]).
+    static MOVED: RefCell<std::collections::VecDeque<Moved>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Captures a call made on another thread and moves it to the main queue;
+/// it returns at once. Only a call whose result is void can be moved: one
+/// with a result would have to wait for the main thread, which may be
+/// waiting for this one.
+///
+/// # Safety
+/// As for [`imp_entry`].
+unsafe fn move_to_main(imp: &Imp, args: *mut *mut c_void) -> Result<(), HostError> {
+    if imp.result != Type::Void {
+        return raised(
+            "called on a thread that does not run the VM, with a result that thread cannot wait for",
+        );
+    }
+    // SAFETY: Imps are never freed.
+    let imp: &'static Imp = unsafe { &*(imp as *const Imp) };
+    let mut moved = Moved {
+        imp,
+        receiver: None,
+        values: Vec::new(),
+        retained: Vec::new(),
+        strings: Vec::new(),
+    };
+    // SAFETY: each argument is a pointer to a value of its parameter's
+    // type; objects are retained, so that they outlive the call.
+    unsafe {
+        let first = match imp.callee {
+            Callee::Method => {
+                let receiver = *(*args as *const Id);
+                objc_retain(receiver);
+                moved.receiver = Some(receiver);
+                2
+            }
+            Callee::Block => 1,
+            Callee::Function => 0,
+        };
+        for (i, t) in imp.params.iter().enumerate().skip(first) {
+            let (size, _) = size_and_align(t).map_err(HostError::Raised)?;
+            let mut value = vec![0u64; size.div_ceil(8).max(1)];
+            core::ptr::copy_nonoverlapping(
+                *args.add(i) as *const u8,
+                value.as_mut_ptr() as *mut u8,
+                size,
+            );
+            match t {
+                Type::Object | Type::Class | Type::Block => {
+                    let o = value[0] as Id;
+                    if !o.is_null() {
+                        objc_retain(o);
+                        moved.retained.push(o);
+                    }
+                }
+                Type::CString => {
+                    let p = value[0] as *const c_char;
+                    if !p.is_null() {
+                        let copy = CStr::from_ptr(p).to_owned();
+                        value[0] = copy.as_ptr() as u64;
+                        moved.strings.push(copy);
+                    }
+                }
+                _ => {}
+            }
+            moved.values.push(value);
+        }
+        let context = Box::into_raw(Box::new(moved));
+        dispatch_async_f(
+            &raw const _dispatch_main_q as *mut c_void,
+            context as *mut c_void,
+            arrived,
+        );
+    }
+    Ok(())
+}
+
+/// On the main thread: a moved call arrived. It waits for the VM to be
+/// idle.
+extern "C" fn arrived(context: *mut c_void) {
+    // SAFETY: made by move_to_main, once.
+    let moved = unsafe { Box::from_raw(context as *mut Moved) };
+    MOVED.with_borrow_mut(|q| q.push_back(*moved));
+    crate::app::wake();
+}
+
+/// Runs the calls moved from other threads, as idle callbacks; the run
+/// loop does so when the VM is idle (`app`).
+pub(crate) fn run_moved() {
+    while let Some(moved) = MOVED.with_borrow_mut(|q| q.pop_front()) {
+        let mut values = Vec::with_capacity(moved.values.len() + 1);
+        let marshalled = STATE.with(|s| match s.try_borrow_mut() {
+            Ok(mut s) => match s.as_mut() {
+                Some(h) => {
+                    if let Some(r) = moved.receiver {
+                        values.push(HostValue::Ref(h.intern(r)));
+                    }
+                    let first = moved.imp.params.len() - moved.values.len();
+                    for (t, v) in moved.imp.params[first..].iter().zip(&moved.values) {
+                        // SAFETY: the bytes of a value of type `t`.
+                        values.push(unsafe { h.read(t, v.as_ptr() as *const u8, false, false) }?);
+                    }
+                    Ok(())
+                }
+                None => raised("no host"),
+            },
+            Err(_) => raised("the host was busy"),
+        });
+        for o in moved.receiver.iter().chain(&moved.retained) {
+            // SAFETY: retained by move_to_main; the table keeps its own.
+            unsafe { objc_release(*o) };
+        }
+        let outcome = marshalled.and_then(|()| call_expat(moved.imp.expat, &values));
+        if let Err(e) = outcome {
+            eprintln!(
+                "eastasia: the Newspeak {} called from another thread failed: {e:?}",
+                moved.imp.selector
+            );
+        }
+    }
 }
 
 /// The key of a host operation: a String, borrowed.

@@ -60,6 +60,67 @@ unsafe extern "C" {
     pub fn free(p: *mut c_void);
 }
 
+/// Core Foundation's run loop (FFI design, section 11.1).
+#[repr(C)]
+pub struct CFRunLoopTimerContext {
+    pub version: isize,
+    pub info: *mut c_void,
+    pub retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    pub release: Option<unsafe extern "C" fn(*const c_void)>,
+    pub copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+}
+
+#[repr(C)]
+pub struct CFRunLoopSourceContext {
+    pub version: isize,
+    pub info: *mut c_void,
+    pub retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    pub release: Option<unsafe extern "C" fn(*const c_void)>,
+    pub copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    pub equal: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> bool>,
+    pub hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+    pub schedule: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+    pub cancel: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+    pub perform: Option<extern "C" fn(*mut c_void)>,
+}
+
+unsafe extern "C" {
+    pub static kCFRunLoopCommonModes: *const c_void;
+    pub fn CFRunLoopGetMain() -> *mut c_void;
+    pub fn CFRunLoopWakeUp(run_loop: *mut c_void);
+    pub fn CFAbsoluteTimeGetCurrent() -> f64;
+    pub fn CFRunLoopTimerCreate(
+        allocator: *const c_void,
+        fire_date: f64,
+        interval: f64,
+        flags: u64,
+        order: isize,
+        callout: extern "C" fn(*mut c_void, *mut c_void),
+        context: *mut CFRunLoopTimerContext,
+    ) -> *mut c_void;
+    pub fn CFRunLoopTimerSetNextFireDate(timer: *mut c_void, date: f64);
+    pub fn CFRunLoopAddTimer(run_loop: *mut c_void, timer: *mut c_void, mode: *const c_void);
+    pub fn CFRunLoopRemoveTimer(run_loop: *mut c_void, timer: *mut c_void, mode: *const c_void);
+    pub fn CFRunLoopSourceCreate(
+        allocator: *const c_void,
+        order: isize,
+        context: *mut CFRunLoopSourceContext,
+    ) -> *mut c_void;
+    pub fn CFRunLoopSourceSignal(source: *mut c_void);
+    pub fn CFRunLoopAddSource(run_loop: *mut c_void, source: *mut c_void, mode: *const c_void);
+    pub fn CFRunLoopRemoveSource(run_loop: *mut c_void, source: *mut c_void, mode: *const c_void);
+}
+
+unsafe extern "C" {
+    /// The main dispatch queue (`dispatch_get_main_queue()`).
+    pub static _dispatch_main_q: u8;
+    pub fn dispatch_async_f(
+        queue: *mut c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
 /// `RTLD_LAZY` on macOS.
 pub const RTLD_LAZY: c_int = 1;
 /// `RTLD_GLOBAL` on macOS.
