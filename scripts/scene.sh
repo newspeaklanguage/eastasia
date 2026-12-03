@@ -9,7 +9,12 @@
 # small window shows for a moment; the application never activates), and
 # a recording of it replayed headless on both VMs; then
 # newspeak/EastasiaSceneTreeEventsProbeApp.ns (events from AppKit to the
-# scene's nodes) the same way. Builds the packager as
+# scene's nodes) the same way; then the Hopscotch fork
+# (newspeak/HOPSCOTCH_FOR_SCENES_DESIGN_2026-12-02.md): its layout and its
+# presenters headless on both VMs (EastasiaSceneLayoutProbeApp,
+# EastasiaHopscotchProbeApp, EastasiaHopscotchInteractionProbeApp), and in
+# native windows (EastasiaHopscotchWindowProbeApp,
+# EastasiaHopscotchInteractionWindowProbeApp). Builds the packager as
 # scripts/ffi.sh does, if it is not built.
 set -eu
 cd "$(dirname "$0")/.."
@@ -101,4 +106,30 @@ package EastasiaSceneTreeSpeedProbeApp.ns speed "$NEWSPEAK/SceneTree.ns" "$NEWSP
 EASTASIA_JIT=0 within 120 "$EA" --app "$OUT/speed.eus" > "$OUT/speed.txt" 2>&1 || true
 cat "$OUT/speed.txt"
 tail -1 "$OUT/speed.txt" | grep -qx done || { echo "the speed probe failed"; exit 1; }
-echo "The scene tree: the model's checks ok on Eastasia (interpreted and compiled) and on Eurasia; drawn by CoreGraphics and CoreText, its pixels ok, interpreted and compiled; AppKit's events reach its nodes; changes redraw only what they damaged; the recordings replay on both VMs."
+echo "== the Hopscotch fork: SceneLayout and HopscotchForScenes, headless (steps 1 and 2)"
+package EastasiaSceneLayoutProbeApp.ns layout "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns"
+package EastasiaHopscotchProbeApp.ns hopscotch "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchInteractionProbeApp.ns interaction "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+for app in layout hopscotch interaction; do
+  EASTASIA_JIT=0 "$EA" "$OUT/$app.eus" > "$OUT/$app.txt" 2>&1 || true
+  EASTASIA_JIT=1 EASTASIA_JIT_WAIT=1 "$EA" "$OUT/$app.eus" > "$OUT/$app-compiled.txt" 2>&1 || true
+  "$EU" "$OUT/$app.eus" > "$OUT/$app-eurasia.txt" 2>&1 || true
+  cat "$OUT/$app.txt"
+  for f in $app $app-compiled $app-eurasia; do
+    tail -1 "$OUT/$f.txt" | grep -qx done || { cat "$OUT/$f.txt"; echo "the $app probe failed ($f)"; exit 1; }
+  done
+done
+echo "== the Hopscotch fork in native windows (steps 1 and 2)"
+package EastasiaHopscotchWindowProbeApp.ns hopscotch-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchInteractionWindowProbeApp.ns interaction-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+for app in hopscotch-window interaction-window; do
+  EASTASIA_JIT=0 within 60 "$EA" --app "$OUT/$app.eus" > "$OUT/$app.txt" 2>&1 || true
+  EASTASIA_JIT=1 EASTASIA_JIT_WAIT=1 within 60 "$EA" --app "$OUT/$app.eus" > "$OUT/$app-compiled.txt" 2>&1 || true
+  cat "$OUT/$app.txt"
+  for f in $app $app-compiled; do
+    tail -1 "$OUT/$f.txt" | grep -qx done || { cat "$OUT/$f.txt"; echo "the $app probe failed ($f)"; exit 1; }
+    # a callback that raised is reported on stderr, and the run goes on
+    ! grep -q "failed:" "$OUT/$f.txt" || { cat "$OUT/$f.txt"; echo "a callback failed in the $app probe ($f)"; exit 1; }
+  done
+done
+echo "The scene tree: the model's checks ok on Eastasia (interpreted and compiled) and on Eurasia; drawn by CoreGraphics and CoreText, its pixels ok, interpreted and compiled; AppKit's events reach its nodes; changes redraw only what they damaged; the recordings replay on both VMs. The Hopscotch fork lays out and shows presenters, and its buttons, links, checkboxes, keyed reconciliation and native menus work, headless on both VMs and in native windows."
