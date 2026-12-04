@@ -277,6 +277,11 @@ impl Host for Recorder<'_> {
         self.inner.released(references);
     }
 
+    // Not an event either, for the same reasons.
+    fn host_held(&mut self, groups: &[(Vec<u32>, Vec<u32>)]) {
+        self.inner.host_held(groups);
+    }
+
     fn print(&mut self, text: &str) {
         self.log.events.push(Event::Print(String::from(text)));
         self.inner.print(text);
