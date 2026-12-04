@@ -267,6 +267,11 @@ impl Host for Recorder<'_> {
         self.inner.weak_cleared(clearing);
     }
 
+    // Logged in the clearing they are delivered at (weak_cleared).
+    fn dropped_expats(&mut self) -> Vec<u32> {
+        self.inner.dropped_expats()
+    }
+
     // Not an event: the program never observes it, and a replay makes none.
     fn released(&mut self, references: &[u32]) {
         self.inner.released(references);
@@ -853,7 +858,7 @@ pub fn replay(
 /// The log file's magic number.
 pub const LOG_MAGIC: [u8; 4] = *b"EURL";
 /// The log format's version.
-pub const LOG_VERSION: u16 = 3;
+pub const LOG_VERSION: u16 = 6;
 
 /// Why a log could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1081,6 +1086,10 @@ impl Log {
                         o.uv(number);
                         o.uv(index.into());
                     }
+                    o.uv(clearing.dropped.len() as u64);
+                    for &expat in &clearing.dropped {
+                        o.uv(expat.into());
+                    }
                 }
             }
         }
@@ -1101,7 +1110,11 @@ impl Log {
         let version = u16::from_le_bytes(i.take(2)?.try_into().expect("2 bytes"));
         // Weak clearing is an input since version 3 (Eastasia design,
         // section 3.2): an older log does not say what was cleared, so it
-        // cannot be replayed.
+        // cannot be replayed. Version 4 logs hold snapshot format 10's
+        // checkpoints, which save the clock: a replay of an older log would
+        // write checkpoints whose digests differ from its own. Version 5
+        // clearings say which expats the host dropped (expat lifetime
+        // design, section 4), which an older log cannot.
         if version != LOG_VERSION {
             return Err(LogError(format!(
                 "log format {version}; this VM reads {LOG_VERSION}. Record again"
@@ -1196,7 +1209,16 @@ impl Log {
                     for _ in 0..k {
                         cleared.push((i.uv()?, i.u32()?));
                     }
-                    Event::Cleared(Clearing { cleared, next })
+                    let k = i.uv()?;
+                    let mut dropped = Vec::new();
+                    for _ in 0..k {
+                        dropped.push(i.u32()?);
+                    }
+                    Event::Cleared(Clearing {
+                        cleared,
+                        next,
+                        dropped,
+                    })
                 }
                 t => return Err(LogError(format!("unknown event {t}"))),
             };
@@ -1311,6 +1333,7 @@ mod tests {
                 Event::Cleared(Clearing {
                     cleared: alloc::vec![(5, 0), (1 << 61, crate::host::MOURNED)],
                     next: 9,
+                    dropped: alloc::vec![3, u32::MAX - 2],
                 }),
                 Event::Utc(-3),
                 Event::Random(alloc::vec![1, 2]),

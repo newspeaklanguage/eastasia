@@ -27,5 +27,6 @@ mod runtime;
 
 #[cfg(target_os = "macos")]
 pub use objc::{
-    ObjcHost, host_operation, reference_counts, released, set_idle_handler, set_nested_host,
+    ObjcHost, blocks_disposed, dropped_expats, host_operation, reference_counts, released,
+    set_idle_handler, set_nested_host,
 };

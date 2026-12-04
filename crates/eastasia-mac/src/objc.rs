@@ -19,7 +19,8 @@
 //! - a structure type, which makes structures (`New`);
 //! - a C function, with its signature.
 //!
-//! Nothing is released yet: that is step 4 (`Host::released`).
+//! A block made from a closure is such an object too; when nothing holds
+//! it any more, it is freed with its libffi closure.
 
 use core::cell::{Cell, RefCell};
 use core::ffi::{CStr, c_char, c_void};
@@ -191,6 +192,8 @@ pub struct ObjcHost {
     names: HashMap<String, u32>,
     ns_string: Id,
     trace: bool,
+    /// The block descriptor (its address) of each signature.
+    descriptors: HashMap<String, usize>,
     bridge: Bridge,
     frameworks: HashSet<String>,
     ffi: FfiTypes,
@@ -237,6 +240,7 @@ impl ObjcHost {
             names: HashMap::new(),
             ns_string,
             trace: std::env::var_os("EASTASIA_FFI_TRACE").is_some(),
+            descriptors: HashMap::new(),
             bridge: Bridge::default(),
             frameworks: HashSet::new(),
             ffi: FfiTypes::default(),
@@ -851,7 +855,7 @@ impl ObjcHost {
         if params.len() < 2 || params.len() != name.matches(':').count() + 2 {
             return raised(format!("{types} are not the types of {name}"));
         }
-        let code = self.closure(*expat, &name, &result, &params, Callee::Method)?;
+        let (code, _) = self.closure(*expat, &name, &result, &params, Callee::Method)?;
         let c_types = c_string(&types, "types")?;
         // SAFETY: a class, a selector, an IMP of the types given; the
         // runtime copies the types.
@@ -863,7 +867,8 @@ impl ObjcHost {
 
     /// A libffi closure of the signature `result` and `params` (`self` and
     /// `_cmd`, or the block, included) that runs expat `expat`: the code
-    /// address. Never freed, like the expat.
+    /// address, and the Imp behind it. A block's are freed with the block
+    /// ([`dispose_block`]); a method's and a callback's never.
     fn closure(
         &mut self,
         expat: u32,
@@ -871,7 +876,7 @@ impl ObjcHost {
         result: &Type,
         params: &[Type],
         callee: Callee,
-    ) -> Result<*const c_void, HostError> {
+    ) -> Result<(*const c_void, *mut Imp), HostError> {
         let result = self.resolve(result)?;
         let params = params
             .iter()
@@ -884,6 +889,7 @@ impl ObjcHost {
             .collect::<Result<Vec<_>, _>>()
             .map_err(HostError::Raised)?;
         let imp = Box::leak(Box::new(Imp {
+            closure: core::ptr::null_mut(),
             expat,
             selector: what.into(),
             result,
@@ -901,8 +907,8 @@ impl ObjcHost {
             },
             types: ffi_types,
         }));
-        // SAFETY: the Imp is never freed, so its cif and types outlive the
-        // closure.
+        // SAFETY: the Imp is freed only after its closure, so its cif and
+        // types outlive the closure.
         let code = unsafe {
             if ffi_prep_cif(
                 &mut imp.cif,
@@ -912,51 +918,77 @@ impl ObjcHost {
                 imp.types.as_mut_ptr(),
             ) != FFI_OK
             {
+                drop(Box::from_raw(imp as *mut Imp));
                 return raised(format!("libffi cannot describe {what}"));
             }
-            eastasia_closure(&mut imp.cif, imp_entry, imp as *mut Imp as *mut c_void)
+            let user = imp as *mut Imp as *mut c_void;
+            eastasia_closure(&mut imp.cif, imp_entry, user, &mut imp.closure)
         };
         if code.is_null() {
+            // SAFETY: made above, and no closure refers to it.
+            drop(unsafe { Box::from_raw(imp as *mut Imp) });
             return raised("libffi cannot make a closure");
         }
-        Ok(code)
+        CALLERS.lock().expect("not poisoned").made(expat);
+        Ok((code, imp))
     }
 
     /// A closure as an Objective-C block of the signature `encoding`
-    /// (result first, then the parameters after the block itself): a
-    /// global block, which copying and releasing leave as it is, so it
-    /// lives as long as the host (design, section 5).
+    /// (result first, then the parameters after the block itself): a heap
+    /// block, which the table holds while the VM has its Alien and
+    /// Objective-C holds for as long as it likes. When the last of them
+    /// lets go, the block, its libffi closure and its Imp are freed
+    /// ([`dispose_block`]), and once no block of its expat is left the VM
+    /// is told the expat is dropped ([`dropped_expats`]; expat lifetime
+    /// design, sections 4 and 7).
     fn block(&mut self, expat: u32, encoding: &str) -> Result<HostValue, HostError> {
         let Some((result, mut params)) = parse_method(encoding) else {
             return raised(format!("cannot read the signature {encoding}"));
         };
         params.insert(0, Type::Block);
-        let invoke = self.closure(expat, "a block", &result, &params, Callee::Block)?;
         let signature: String = core::iter::once(&result)
             .chain(&params)
             .map(Type::encoding)
             .collect();
-        let signature = CString::new(signature).expect("no NUL").into_raw();
-        let descriptor = Box::leak(Box::new(BlockDescriptor {
-            reserved: 0,
-            size: size_of::<BlockLiteral>(),
-            signature,
-        }));
-        // SAFETY: the runtime's class of global blocks.
-        let isa = unsafe { dlsym(RTLD_DEFAULT, c"_NSConcreteGlobalBlock".as_ptr()) };
+        // One descriptor for all the blocks of a signature, never freed.
+        let descriptor = match self.descriptors.get(&signature) {
+            Some(&d) => d,
+            None => {
+                let d = Box::leak(Box::new(BlockDescriptor {
+                    reserved: 0,
+                    size: size_of::<BlockLiteral>(),
+                    copy: copy_block,
+                    dispose: dispose_block,
+                    signature: CString::new(signature.clone()).expect("no NUL").into_raw(),
+                })) as *const BlockDescriptor as usize;
+                self.descriptors.insert(signature, d);
+                d
+            }
+        };
+        // SAFETY: the runtime's class of stack blocks.
+        let isa = unsafe { dlsym(RTLD_DEFAULT, c"_NSConcreteStackBlock".as_ptr()) };
         if isa.is_null() {
             return raised("the blocks runtime is not loaded");
         }
-        let block = Box::leak(Box::new(BlockLiteral {
+        let (invoke, imp) = self.closure(expat, "a block", &result, &params, Callee::Block)?;
+        let literal = BlockLiteral {
             isa,
-            flags: BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE,
+            flags: BLOCK_HAS_COPY_DISPOSE | BLOCK_HAS_SIGNATURE,
             reserved: 0,
             invoke,
-            descriptor,
-        }));
-        Ok(HostValue::Ref(
-            self.intern(block as *mut BlockLiteral as Id),
-        ))
+            descriptor: descriptor as *const BlockDescriptor,
+            imp,
+        };
+        // SAFETY: a stack block of clang's layout, which the runtime copies
+        // to the heap, counted once. The table then holds it (intern
+        // retains), so the count made here is given back.
+        let r = unsafe {
+            let block = _Block_copy(&literal as *const BlockLiteral as *const c_void);
+            let r = self.intern(block as Id);
+            _Block_release(block);
+            r
+        };
+        Ok(HostValue::Ref(r))
     }
 
     /// A closure as a C function of the signature `encoding` (result
@@ -966,7 +998,7 @@ impl ObjcHost {
         let Some(signature) = Signature::parse(encoding) else {
             return raised(format!("cannot read the signature {encoding}"));
         };
-        let code = self.closure(
+        let (code, _) = self.closure(
             expat,
             "a callback",
             &signature.result,
@@ -2149,6 +2181,8 @@ impl Pending {
 /// signature (`self` and `_cmd` included), for the libffi closure that is
 /// its IMP.
 struct Imp {
+    /// The libffi closure whose user data this is, to free it by.
+    closure: *mut c_void,
     expat: u32,
     selector: String,
     result: Type,
@@ -2180,17 +2214,99 @@ struct BlockLiteral {
     reserved: i32,
     invoke: *const c_void,
     descriptor: *const BlockDescriptor,
+    /// What a block made here captures: the Imp behind `invoke`.
+    imp: *mut Imp,
 }
 
+/// A block's descriptor, with the helpers the runtime calls when it
+/// copies a stack block to the heap and when it frees the copy.
 #[repr(C)]
 struct BlockDescriptor {
     reserved: usize,
     size: usize,
+    copy: unsafe extern "C" fn(*mut BlockLiteral, *const BlockLiteral),
+    dispose: unsafe extern "C" fn(*mut BlockLiteral),
     signature: *const c_char,
 }
 
-const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
 const BLOCK_HAS_SIGNATURE: i32 = 1 << 30;
+
+/// How many blocks made here have been freed, on whatever thread.
+static BLOCKS_DISPOSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// How many blocks made from closures have been freed, all told.
+pub fn blocks_disposed() -> usize {
+    BLOCKS_DISPOSED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// What can still call each expat, and the expats nothing can call any
+/// more (expat lifetime design, section 4): the VM frees those and gives
+/// their numbers out again. A block is freed on whatever thread lets go
+/// of it last, so this is shared and locked.
+struct Callers {
+    /// How many closures made here (blocks, methods, C callbacks) run
+    /// each expat. A method's and a callback's are never freed, so an
+    /// expat that has one is never dropped.
+    live: std::collections::BTreeMap<u32, usize>,
+    /// The expats whose last caller was freed, not yet told to the VM.
+    dropped: std::collections::BTreeSet<u32>,
+}
+
+impl Callers {
+    /// A closure was made for `expat`. If the expat was about to be
+    /// reported as dropped (the VM had not been told yet, so the number
+    /// still names the same object), it no longer is.
+    fn made(&mut self, expat: u32) {
+        *self.live.entry(expat).or_insert(0) += 1;
+        self.dropped.remove(&expat);
+    }
+
+    /// A block of `expat` was freed.
+    fn freed(&mut self, expat: u32) {
+        if let Some(n) = self.live.get_mut(&expat) {
+            *n -= 1;
+            if *n == 0 {
+                self.live.remove(&expat);
+                self.dropped.insert(expat);
+            }
+        }
+    }
+}
+
+static CALLERS: std::sync::Mutex<Callers> = std::sync::Mutex::new(Callers {
+    live: std::collections::BTreeMap::new(),
+    dropped: std::collections::BTreeSet::new(),
+});
+
+/// The expats that nothing made here can call any more, each reported
+/// once (`Host::dropped_expats`): the VM frees them and may give their
+/// numbers out again.
+pub fn dropped_expats() -> Vec<u32> {
+    let mut callers = CALLERS.lock().expect("not poisoned");
+    core::mem::take(&mut callers.dropped).into_iter().collect()
+}
+
+/// The copy to the heap moved the Imp's pointer with the rest; nothing
+/// more to do.
+unsafe extern "C" fn copy_block(_to: *mut BlockLiteral, _from: *const BlockLiteral) {}
+
+/// The runtime frees a block made here, which nothing holds any more, so
+/// it is not running: its libffi closure and its Imp go with it. This may
+/// be on any thread, so it touches nothing of the host's.
+unsafe extern "C" fn dispose_block(block: *mut BlockLiteral) {
+    // SAFETY: a block made by `ObjcHost::block`, disposed of once; its Imp
+    // was leaked there and its closure made by eastasia_closure.
+    unsafe {
+        let imp = Box::from_raw((*block).imp);
+        eastasia_closure_free(imp.closure);
+        if std::env::var_os("EASTASIA_FFI_TRACE").is_some() {
+            eprintln!("ffi: a block of expat {} freed", imp.expat);
+        }
+        CALLERS.lock().expect("not poisoned").freed(imp.expat);
+    }
+    BLOCKS_DISPOSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// The type encoding of the method `sel` that `class` inherits, or that
 /// one of its protocols declares.
@@ -2375,7 +2491,7 @@ unsafe extern "C" fn imp_entry(
     args: *mut *mut c_void,
     user: *mut c_void,
 ) {
-    // SAFETY: `user` is the method's Imp, which is never freed.
+    // SAFETY: `user` is the closure's Imp, which lives as long as it.
     let imp = unsafe { &*(user as *const Imp) };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: libffi passes a pointer to each argument, of the types the
@@ -3496,7 +3612,7 @@ mod tests {
         op(
             HostOp::Call,
             array,
-            &[s("enumerateObjectsUsingBlock:"), each],
+            &[s("enumerateObjectsUsingBlock:"), each.clone()],
             &mut vm,
         )
         .unwrap();
@@ -3514,7 +3630,7 @@ mod tests {
             op(
                 HostOp::Call,
                 array,
-                &[s("sortedArrayUsingComparator:"), longest],
+                &[s("sortedArrayUsingComparator:"), longest.clone()],
                 &mut vm,
             )
             .unwrap(),
@@ -3528,6 +3644,61 @@ mod tests {
             ),
             Ok(s("ccc,bb,a"))
         );
+        // A block nothing holds any more is freed, with its closure: these
+        // two when the VM lets go of them, since the array kept neither.
+        let freed = blocks_disposed();
+        released(&[reference(each), reference(longest)]);
+        assert!(blocks_disposed() >= freed + 2);
+        // An expat is dropped when the last of its blocks is freed, and
+        // not before; one made a block again before the VM hears of it
+        // is not dropped.
+        let block = |vm: &mut FakeVm| {
+            op(
+                HostOp::Call,
+                HOST_GLOBAL,
+                &[s("block:signature:"), HostValue::Expat(770_001), s("v")],
+                vm,
+            )
+            .unwrap()
+        };
+        let (one, two) = (block(&mut vm), block(&mut vm));
+        released(&[reference(one)]);
+        assert!(!dropped_expats().contains(&770_001));
+        released(&[reference(two)]);
+        let again = block(&mut vm);
+        assert!(!dropped_expats().contains(&770_001));
+        released(&[reference(again)]);
+        assert!(dropped_expats().contains(&770_001));
+        assert!(!dropped_expats().contains(&770_001));
+        // One that Objective-C still holds is not, and can still be called.
+        let kept = op(
+            HostOp::Call,
+            HOST_GLOBAL,
+            &[s("block:signature:"), HostValue::Expat(3), s("v@Q^B")],
+            &mut vm,
+        )
+        .unwrap();
+        let holder = reference(op(HostOp::New, array_class, &[], &mut vm).unwrap());
+        op(
+            HostOp::Call,
+            holder,
+            &[s("addObject:"), kept.clone()],
+            &mut vm,
+        )
+        .unwrap();
+        let freed = blocks_disposed();
+        released(&[reference(kept)]);
+        assert_eq!(blocks_disposed(), freed);
+        let kept = op(HostOp::Call, holder, &[s("firstObject")], &mut vm).unwrap();
+        let calls = vm.calls.len();
+        op(
+            HostOp::Call,
+            array,
+            &[s("enumerateObjectsUsingBlock:"), kept],
+            &mut vm,
+        )
+        .unwrap();
+        assert!(vm.calls.len() > calls);
         // A closure itself is refused, with the way to make a block.
         let e = op(
             HostOp::Call,

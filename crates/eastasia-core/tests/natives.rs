@@ -42,10 +42,12 @@ fn world() -> World {
 impl World {
     fn call(&mut self, native: Native, receiver: Value, args: &[Value]) -> Outcome {
         let mut host = NoHost;
+        let mut clock = eastasia_core::host::Clock::default();
         let mut ctx = NativeContext {
             heap: &mut self.heap,
             roles: &self.roles,
             host: &mut host,
+            clock: &mut clock,
             space: Space::Actor(0),
         };
         natives::invoke(native, receiver, args, &mut ctx)

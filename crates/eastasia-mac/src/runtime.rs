@@ -188,12 +188,20 @@ unsafe extern "C" {
     ) -> c_int;
 
     /// `src/try.m`: a libffi closure calling `fun` with `user`; its code
-    /// address, or NULL.
+    /// address, or NULL. `handle` gets what `eastasia_closure_free` takes.
     pub fn eastasia_closure(
         cif: *mut ffi_cif,
         fun: unsafe extern "C" fn(*mut ffi_cif, *mut c_void, *mut *mut c_void, *mut c_void),
         user: *mut c_void,
+        handle: *mut *mut c_void,
     ) -> *const c_void;
+
+    /// `src/try.m`: frees a closure that is not running.
+    pub fn eastasia_closure_free(handle: *mut c_void);
+
+    /// The blocks runtime: a stack block's copy on the heap, counted once.
+    pub fn _Block_copy(block: *const c_void) -> *mut c_void;
+    pub fn _Block_release(block: *const c_void);
 
     /// `src/try.m`: `ffi_call` inside `@try`; NULL, or a description of
     /// the exception to free.

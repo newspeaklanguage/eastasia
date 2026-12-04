@@ -26,8 +26,9 @@ char *eastasia_ffi_call(ffi_cif *cif, void (*fn)(void), void *rvalue, void **ava
 // A libffi closure for `cif` that calls `fun` with `user`: the code
 // address, which is an Objective-C method's IMP; NULL when libffi cannot
 // make one. On arm64 macOS libffi's static trampolines need no writable
-// and executable memory. Never freed: methods live as long as their class.
-void *eastasia_closure(ffi_cif *cif, void (*fun)(ffi_cif *, void *, void **, void *), void *user) {
+// and executable memory. `*handle` is what eastasia_closure_free takes; a
+// method's is never freed, since methods live as long as their class.
+void *eastasia_closure(ffi_cif *cif, void (*fun)(ffi_cif *, void *, void **, void *), void *user, void **handle) {
     void *code = NULL;
     ffi_closure *closure = ffi_closure_alloc(sizeof(ffi_closure), &code);
     if (closure == NULL) {
@@ -37,5 +38,11 @@ void *eastasia_closure(ffi_cif *cif, void (*fun)(ffi_cif *, void *, void **, voi
         ffi_closure_free(closure);
         return NULL;
     }
+    *handle = closure;
     return code;
+}
+
+// Frees a closure eastasia_closure made, which must not be running.
+void eastasia_closure_free(void *handle) {
+    ffi_closure_free(handle);
 }

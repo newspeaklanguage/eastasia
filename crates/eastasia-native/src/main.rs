@@ -118,6 +118,13 @@ impl Host for CommandLineHost {
         }
     }
 
+    /// The expats whose blocks are all freed (expat lifetime design,
+    /// section 4). Nothing is freed with `EASTASIA_FFI_KEEP`, so then
+    /// there are none.
+    fn dropped_expats(&mut self) -> Vec<u32> {
+        eastasia_mac::dropped_expats()
+    }
+
     fn host_operation(
         &mut self,
         op: HostOp,

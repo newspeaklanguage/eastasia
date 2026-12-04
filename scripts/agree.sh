@@ -69,11 +69,26 @@ EASTASIA_GC_EXTRA=311 matched "$EA" --replay "$OUT/eurasia.log" 1
 # eurasiaUploadLog; copy the log to target/ide/session.eurl): the IDE's image
 # runs on Eastasia with the browser's answers taken from the log, and must
 # reach every checkpoint with Eurasia's digest. Skipped when there is none.
+# The session is replayed on Eurasia's main tree if it is built
+# (EURASIA_MAIN; this script does not build it): the contract tree's VM does
+# not release expats, which an IDE session does. From a checkpoint too, if
+# the recording has as many.
+MAIN=${EURASIA_MAIN:-$EASTASIA/../eurasia}/target/release/eurasia
+IDE_FROM=
 if [ -f target/ide/session.eurl ]; then
   echo "== an IDE session recorded in a browser"
-  matched "$EU" --replay target/ide/session.eurl
+  if [ -x "$MAIN" ]; then
+    matched "$MAIN" --replay target/ide/session.eurl
+  else
+    echo "(not replayed on Eurasia: $MAIN is not built)"
+  fi
   matched "$EA" --replay target/ide/session.eurl
-  matched "$EA" --replay target/ide/session.eurl 2
+  if "$EA" --replay target/ide/session.eurl 2 2>&1 | grep -q 'the log has'; then
+    echo "(no checkpoint 2 in the session: not replayed from one)"
+  else
+    IDE_FROM=2
+    matched "$EA" --replay target/ide/session.eurl 2
+  fi
   EASTASIA_GC_VERIFY=1 EASTASIA_GC_EXTRA=311 matched "$EA" --replay target/ide/session.eurl
 fi
 # The compiler (design, section 7): compiled code runs over the
@@ -99,7 +114,7 @@ matched "$EU" --replay "$OUT/eastasia-jit.log"
 matched "$EU" --replay "$OUT/eastasia-jit.log" 3
 if [ -f target/ide/session.eurl ]; then
   EASTASIA_JIT=5 matched "$EA" --replay target/ide/session.eurl
-  EASTASIA_JIT=5 matched "$EA" --replay target/ide/session.eurl 2
+  [ -z "$IDE_FROM" ] || EASTASIA_JIT=5 matched "$EA" --replay target/ide/session.eurl 2
 fi
 if [ "${JIT_GATE:-}" = 1 ]; then
   EASTASIA_JIT=1 matched "$EA" --replay "$OUT/eurasia.log"

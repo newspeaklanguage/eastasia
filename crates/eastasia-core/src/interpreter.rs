@@ -32,12 +32,13 @@ use core::fmt;
 
 use crate::bytecode::{SendKind, instruction_length, op};
 use crate::gc;
-use crate::host::Host;
+use crate::host::{Clock, Host};
 use crate::host::{HostCallbacks, HostError, HostValue};
 use crate::machine::{ActorState, FrameState, MachineState};
 use crate::natives::{self, Native, NativeContext, Outcome, Reason};
 use crate::object::{
-    Access, Body, FROZEN, Format, Heap, MethodHeader, MethodKind, PromiseRecord, Space, VALUE,
+    Access, Body, FROZEN, Format, Heap, MethodHeader, MethodKind, PromiseRecord, SHARED, Space,
+    VALUE, VALUE_CLASS,
 };
 use crate::roles::{Role, Roles};
 use crate::value::Value;
@@ -474,12 +475,19 @@ struct CacheEntry {
 /// call `perform: name withArguments: arguments` (`Call`: the name, the
 /// selector's first keyword; the target, the `perform:withArguments:`
 /// method), or `false` (`isKindOf…`, no arguments). `None`: the method
-/// itself runs (`isDead`, `new`, any other class).
+/// itself runs (`isDead`, `new`, any other class). `Unasked`: the method
+/// runs, and the send is not cached, because the kernel has not yet asked
+/// the host how it names methods; once it has, the decision is made for
+/// good. So which way a send goes depends only on the program's state,
+/// never on what the cache holds or evicts: the two ways allocate
+/// differently, and the allocation clock is part of the contract (Eastasia
+/// design, section 3.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AlienSend {
     None,
     Call(Value),
     False,
+    Unasked,
 }
 
 /// A hit in the lookup cache: what the send runs, and the object it runs
@@ -568,6 +576,12 @@ pub struct Vm {
     /// object crossing again crosses as the same expat (section 3.2).
     /// Rebuilt whenever objects move ([`Vm::rebuild_expat_index`]).
     expat_index: alloc::collections::BTreeMap<(u64, u32), u32>,
+    /// The free expat numbers (those the host dropped), lowest first,
+    /// rebuilt with the index.
+    free_expats: BTreeSet<u32>,
+    /// The program's clock: the host's, shifted after a restore into a new
+    /// host so that time goes on ([`Clock`]).
+    clock: Clock,
     /// Callbacks now running, nested.
     callback_depth: usize,
     /// Whether the innermost callback runs with no turn under it (see
@@ -770,6 +784,8 @@ impl Vm {
             current: 0,
             expats: Vec::new(),
             expat_index: alloc::collections::BTreeMap::new(),
+            free_expats: BTreeSet::new(),
+            clock: Clock::default(),
             callback_depth: 0,
             callback_idle: false,
             program_version: 0,
@@ -1250,6 +1266,7 @@ impl Vm {
     fn clearing_point(&mut self, full: bool, host: &mut dyn Host) -> gc::Statistics {
         match host.weak_clearing() {
             Some(clearing) => {
+                self.drop_expats(&clearing.dropped);
                 self.apply_clearing(&clearing.cleared);
                 let statistics = self.collect(Collection::KeepingWeak);
                 self.gc_counter = self.heap.allocation_counter();
@@ -1258,6 +1275,10 @@ impl Vm {
                 statistics
             }
             None => {
+                // What the host can no longer call is freed before the
+                // collection, which may then clear what it kept alive.
+                let dropped = host.dropped_expats();
+                self.drop_expats(&dropped);
                 let statistics = self.collect(if full {
                     Collection::Full
                 } else {
@@ -1267,6 +1288,7 @@ impl Vm {
                 host.weak_cleared(&crate::host::Clearing {
                     cleared: self.heap.take_cleared(),
                     next: self.gc_budget,
+                    dropped,
                 });
                 if full {
                     self.report_released(host);
@@ -1669,6 +1691,7 @@ impl Vm {
             program_version: self.program_version,
             checkpoint_every: self.checkpoint_every,
             last_checkpoint: self.last_checkpoint,
+            clock: self.clock,
         };
         (heap, roles, state)
     }
@@ -1727,6 +1750,7 @@ impl Vm {
         vm.program_version = state.program_version;
         vm.checkpoint_every = state.checkpoint_every;
         vm.last_checkpoint = state.last_checkpoint;
+        vm.clock = state.clock;
         vm
     }
 
@@ -1737,6 +1761,8 @@ impl Vm {
         if self.incarnation_pending {
             self.incarnation_pending = false;
             self.begin_incarnation(host);
+            // Time goes on from the last reading the image had seen.
+            self.clock.restart(host.monotonic_nanos());
         }
         if self.frames.is_empty()
             && let Some(done) = self.next_turn(host)?
@@ -1905,6 +1931,8 @@ impl Vm {
                     values[i] = nil;
                 }
             }
+            // A cached decision was made for the old host.
+            self.flush_lookup_cache();
         }
         self.notify_restore_handler("restored");
     }
@@ -3872,7 +3900,7 @@ impl Vm {
                 self.record_sending(at, rule, n, lineage, &target, e.dnu);
                 if e.dnu {
                     return match e.alien {
-                        AlienSend::None => self
+                        AlienSend::None | AlienSend::Unasked => self
                             .send_does_not_understand(e.method, selector, n, receiver, true, host),
                         AlienSend::False => {
                             let len = self.stack.len();
@@ -3942,6 +3970,11 @@ impl Vm {
                             Some(found) => found,
                             None => (AlienSend::None, self.does_not_understand_method(class)?),
                         };
+                        if alien == AlienSend::Unasked {
+                            return self.send_does_not_understand(
+                                method, selector, n, receiver, true, host,
+                            );
+                        }
                         let header = self.method_header(method)?;
                         self.lookup_cache[i] = Some(CacheEntry {
                             lineage,
@@ -4364,8 +4397,9 @@ impl Vm {
     /// For a not-understood ordinary send of `selector` with `n` arguments to
     /// an instance of `class`: when `class` is the Alien class, what its
     /// #doesNotUnderstand: would do (see [`AlienSend`]), with the
-    /// `perform:withArguments:` method it would send (a call's target);
-    /// `None` where the method itself must run.
+    /// `perform:withArguments:` method it would send (a call's target), or
+    /// `Unasked` with the #doesNotUnderstand: method while the kernel has
+    /// not asked the host; `None` where the method itself must run.
     fn alien_send(
         &mut self,
         class: Value,
@@ -4386,7 +4420,10 @@ impl Vm {
             if answer == self.roles.get(Role::True) {
                 whole = true;
             } else if answer != self.roles.get(Role::False) {
-                return Ok(None);
+                return Ok(Some((
+                    AlienSend::Unasked,
+                    self.does_not_understand_method(class)?,
+                )));
             }
         }
         let Some(perform) = self.lookup_ordinary(class, b"perform:withArguments:")? else {
@@ -4644,6 +4681,7 @@ impl Vm {
                 heap: &mut self.heap,
                 roles: &self.roles,
                 host,
+                clock: &mut self.clock,
                 space: Space::Actor(self.current as u32),
             };
             natives::invoke(
@@ -4730,6 +4768,7 @@ impl Vm {
                         heap: &mut self.heap,
                         roles: &self.roles,
                         host,
+                        clock: &mut self.clock,
                         space: Space::Actor(id),
                     };
                     natives::apply_mixin(mixin, object, nil, &mut ctx)
@@ -5067,6 +5106,15 @@ impl Vm {
                 self.stack.push(answer);
                 Ok(None)
             }
+            Outcome::Reclassify(object, class) => match self.reclassify(object, class) {
+                Ok(now) => {
+                    self.stack.push(now);
+                    Ok(None)
+                }
+                Err(index) => {
+                    self.native_failure(native, receiver, args, Reason::WrongKind(index), host)
+                }
+            },
             Outcome::Collect => {
                 // A safepoint, and a clearing point: the receiver is back
                 // on the stack first.
@@ -5661,6 +5709,7 @@ impl Vm {
                         heap: &mut self.heap,
                         roles: &self.roles,
                         host,
+                        clock: &mut self.clock,
                         space: Space::Actor(self.current as u32),
                     };
                     natives::invoke(native, receiver, &args, &mut ctx)
@@ -5826,11 +5875,11 @@ impl Vm {
             .filter(|&a| self.actors[a].wakeup > 0)
             .min_by_key(|&a| (self.actors[a].wakeup, a));
         match earliest {
-            Some(a) if !host.blocks() && host.monotonic_nanos() < self.actors[a].wakeup => {
-                Ok(Some(Completion::Waiting(self.actors[a].wakeup)))
-            }
+            Some(a) if !host.blocks() && self.clock.now(host) < self.actors[a].wakeup => Ok(Some(
+                Completion::Waiting(self.clock.host(self.actors[a].wakeup)),
+            )),
             Some(a) => {
-                host.wait_until(self.actors[a].wakeup);
+                host.wait_until(self.clock.host(self.actors[a].wakeup));
                 self.actors[a].wakeup = 0;
                 self.current = a;
                 let nil = self.nil();
@@ -6143,40 +6192,7 @@ impl Vm {
             self.heap.class_lineage(float),
         ];
         if !map.is_empty() {
-            let forward = |v: Value| match v.as_reference() {
-                Some(i) => map.get(&i).copied().unwrap_or(v),
-                None => v,
-            };
-            self.heap.forward_identities(&forward);
-            // References were rewritten across the heap, old objects
-            // included, without the barrier.
-            self.heap.require_full_collection();
-            for v in &mut self.stack {
-                *v = forward(*v);
-            }
-            for f in &mut self.frames {
-                f.receiver = forward(f.receiver);
-                f.closure = f.closure.map(forward);
-                f.literals = forward(f.literals);
-                f.mixin = forward(f.mixin);
-            }
-            let pairs: Vec<(Role, Value)> = self.roles.pairs().collect();
-            for (role, v) in pairs {
-                self.roles.set(role, forward(v));
-            }
-            for a in &mut self.actors {
-                a.message_loop = forward(a.message_loop);
-                for p in a.mailbox.iter_mut() {
-                    *p = forward(*p);
-                }
-            }
-            for e in &mut self.expats {
-                e.0 = forward(e.0);
-            }
-            self.rebuild_expat_index();
-            for v in self.symbols.values_mut() {
-                *v = forward(*v);
-            }
+            self.forward_everywhere(&map);
         }
         // Freeze the new program: each new method, mixin and class, and the
         // methods and method arrays its mixins hold.
@@ -6226,6 +6242,159 @@ impl Vm {
             self.lineages_changed(&touched);
         }
         Ok(())
+    }
+
+    /// Forwards each object `map` names (by reference) to its value, in the
+    /// heap and in every root the VM holds (`commit:`'s forwarding pass;
+    /// also `reclassify:as:` when the object moved).
+    fn forward_everywhere(&mut self, map: &BTreeMap<u64, Value>) {
+        let forward = |v: Value| match v.as_reference() {
+            Some(i) => map.get(&i).copied().unwrap_or(v),
+            None => v,
+        };
+        self.heap.forward_identities(&forward);
+        // References were rewritten across the heap, old objects
+        // included, without the barrier.
+        self.heap.require_full_collection();
+        for v in &mut self.stack {
+            *v = forward(*v);
+        }
+        for f in &mut self.frames {
+            f.receiver = forward(f.receiver);
+            f.closure = f.closure.map(forward);
+            f.literals = forward(f.literals);
+            f.mixin = forward(f.mixin);
+        }
+        let pairs: Vec<(Role, Value)> = self.roles.pairs().collect();
+        for (role, v) in pairs {
+            self.roles.set(role, forward(v));
+        }
+        for a in &mut self.actors {
+            a.message_loop = forward(a.message_loop);
+            for p in a.mailbox.iter_mut() {
+                *p = forward(*p);
+            }
+        }
+        for e in &mut self.expats {
+            e.0 = forward(e.0);
+        }
+        self.rebuild_expat_index();
+        for v in self.symbols.values_mut() {
+            *v = forward(*v);
+        }
+    }
+
+    /// `vm reclassify: object as: class`, a one-command commit of the
+    /// formal semantics' `changeObjectClass` (`reflection-semantics.tex`,
+    /// eq. `class-object-heap-effects`; operation list, sections 4 and 6),
+    /// as Eurasia's VM does it: sets `object`'s class to `class`, then
+    /// reconciles its layout (eq. `reconcile-object-layout`): a slot is
+    /// identified by its mixin application and its index there, so the
+    /// slots of every application both chains share keep their values, and
+    /// the new class's other slots start as nil. The nested-class caches
+    /// are slots of their application, so they are kept or dropped with it
+    /// (`reconcileNestedCaches`). Answers where `object` is now: a reshape
+    /// that changes its size moves it, and every reference to it is
+    /// forwarded. Fails, before changing anything, with 1 if `object` is
+    /// not an ordinary object (a Regular one that is not frozen, a value or
+    /// shared, nor of a class the VM gives a meaning to), or 2 if `class`
+    /// is not a class whose instances are ordinary objects, or if a running
+    /// activation on `object` would no longer have its current class on
+    /// `object`'s class chain (eq. `live-activation-record-validity`).
+    ///
+    /// What was learned and compiled goes whole: code running on the
+    /// object was compiled for its old layout.
+    fn reclassify(&mut self, object: Value, class: Value) -> Result<Value, u32> {
+        let kernel = [
+            Role::AlienClass,
+            Role::FarReferenceClass,
+            Role::ExpatClass,
+            Role::MediumIntegerClass,
+        ];
+        let kernel_class = |vm: &Self, c: Value| kernel.iter().any(|&r| vm.roles.get(r) == c);
+        let old_class = self.class_of(object);
+        if self.heap.format(object) != Some(Format::Regular)
+            || self.heap.flags(object) & (FROZEN | VALUE | SHARED) != 0
+            || kernel_class(self, old_class)
+        {
+            return Err(1);
+        }
+        if self.heap.format(class) != Some(Format::Class)
+            || self.heap.flags(class) & VALUE_CLASS != 0
+            || kernel_class(self, class)
+            || natives::basic_new_regular(&self.heap, &self.roles, class).is_none()
+        {
+            return Err(2);
+        }
+        // Each application in a chain, from the top, with its first slot's
+        // index and its slot count.
+        let chain = |vm: &Self, c: Value| -> Result<Vec<(Value, usize, usize)>, VmError> {
+            let mut applications = Vec::new();
+            let mut k = Some(c);
+            while let Some(a) = k {
+                if applications.len() > MAX_FRAMES {
+                    return Err(VmError::Malformed("cyclic superclass chain"));
+                }
+                let b = vm
+                    .heap
+                    .behavior(a)
+                    .ok_or(VmError::Malformed("class expected"))?;
+                let n = vm
+                    .heap
+                    .mixin(b.mixin())
+                    .ok_or(VmError::Malformed("mixin expected"))?
+                    .slot_count() as usize;
+                applications.push((a, 0, n));
+                k = vm.superclass(a)?;
+            }
+            applications.reverse();
+            let mut first = 0;
+            for e in &mut applications {
+                e.1 = first;
+                first += e.2;
+            }
+            Ok(applications)
+        };
+        let old = chain(self, old_class).map_err(|_| 1u32)?;
+        let new = chain(self, class).map_err(|_| 2u32)?;
+        // A running activation on the object keeps its current class (the
+        // application of its method's mixin), which must stay on the chain.
+        for f in &self.frames {
+            if f.receiver != object {
+                continue;
+            }
+            if let Ok(current) = self.find_application_of(f.mixin, old_class)
+                && !new.iter().any(|&(a, _, _)| a == current)
+            {
+                return Err(2);
+            }
+        }
+        let nil = self.nil();
+        let slots: Vec<Value> = {
+            let before = self.heap.regular_slots(object).expect("checked");
+            new.iter()
+                .flat_map(|&(a, _, n)| {
+                    let kept = old
+                        .iter()
+                        .find(|&&(b, _, _)| b == a)
+                        .map(|&(_, first, _)| first);
+                    (0..n).map(move |j| match kept {
+                        Some(first) => before.get(first + j).copied().unwrap_or(nil),
+                        None => nil,
+                    })
+                })
+                .collect()
+        };
+        let now = self.heap.reshape(object, class, slots);
+        if now != object {
+            let map = BTreeMap::from([(object.as_reference().expect("an object"), now)]);
+            self.forward_everywhere(&map);
+        }
+        self.program_version += 1;
+        // The object moved or changed class: what a site noted is void.
+        self.moves = self.moves.wrapping_add(1);
+        self.program_changed(0);
+        Ok(now)
     }
 
     /// Rule Native-Fail: allocates the failure exception and sends it
@@ -6286,8 +6455,16 @@ impl Vm {
                 if let Some(&id) = self.expat_index.get(&(v.to_bits(), owner)) {
                     return Ok(HostValue::Expat(id));
                 }
-                let id = self.expats.len() as u32;
-                self.expats.push((v, owner));
+                let id = match self.free_expats.pop_first() {
+                    Some(id) => {
+                        self.expats[id as usize] = (v, owner);
+                        id
+                    }
+                    None => {
+                        self.expats.push((v, owner));
+                        self.expats.len() as u32 - 1
+                    }
+                };
                 self.expat_index.insert((v.to_bits(), owner), id);
                 Ok(HostValue::Expat(id))
             }
@@ -6591,6 +6768,7 @@ impl Vm {
                 heap: &mut self.heap,
                 roles: &self.roles,
                 host,
+                clock: &mut self.clock,
                 space: Space::Actor(self.current as u32),
             };
             reason.argument(&mut ctx)
@@ -7551,16 +7729,61 @@ impl Vm {
 /// actor, so a call through it answers [`HostError::Dead`].
 pub const RELEASED_EXPAT: u32 = u32::MAX;
 
+/// The owner of a free expat slot, one the host dropped
+/// ([`Host::dropped_expats`]): no actor, and its number is given out again.
+pub const FREE_EXPAT: u32 = u32::MAX - 1;
+
 impl Vm {
-    /// Rebuilds [`Vm::expat_index`] from the table, after objects moved.
+    /// Rebuilds [`Vm::expat_index`] and the free numbers from the table,
+    /// after objects moved.
     fn rebuild_expat_index(&mut self) {
+        self.free_expats = self
+            .expats
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, owner))| owner == FREE_EXPAT)
+            .map(|(i, _)| i as u32)
+            .collect();
         self.expat_index = self
             .expats
             .iter()
             .enumerate()
-            .filter(|&(_, &(_, owner))| owner != RELEASED_EXPAT)
+            .filter(|&(_, &(_, owner))| owner < FREE_EXPAT)
             .map(|(i, &(v, owner))| ((v.to_bits(), owner), i as u32))
             .collect();
+    }
+
+    /// Frees the expats the host says it can no longer enter through
+    /// ([`Host::dropped_expats`]; expat lifetime design, section 4): their
+    /// objects are no longer kept alive, and their numbers are given out
+    /// again. A released expat's tombstone is freed too. A number that
+    /// names no expat, or a free one, is ignored.
+    fn drop_expats(&mut self, dropped: &[u32]) {
+        let nil = self.nil();
+        for &id in dropped {
+            let Some(&(object, owner)) = self.expats.get(id as usize) else {
+                continue;
+            };
+            if owner == FREE_EXPAT {
+                continue;
+            }
+            if owner != RELEASED_EXPAT {
+                self.expat_index.remove(&(object.to_bits(), owner));
+            }
+            self.expats[id as usize] = (nil, FREE_EXPAT);
+            self.free_expats.insert(id);
+        }
+    }
+
+    /// The expats, for measuring: how many still name an object, and how
+    /// many numbers were ever given out (tombstones included).
+    pub fn expat_counts(&self) -> (usize, usize) {
+        let live = self
+            .expats
+            .iter()
+            .filter(|&&(_, owner)| owner < FREE_EXPAT)
+            .count();
+        (live, self.expats.len())
     }
 
     /// `vm releaseExpat: object`: makes the running actor's expat for
@@ -7599,7 +7822,7 @@ impl HostCallbacks for Vm {
         let Some(&(closure, owner)) = self
             .expats
             .get(expat as usize)
-            .filter(|&&(_, owner)| owner != RELEASED_EXPAT)
+            .filter(|&&(_, owner)| owner < FREE_EXPAT)
         else {
             return Err(HostError::Dead);
         };

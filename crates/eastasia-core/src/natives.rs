@@ -217,6 +217,7 @@ natives! {
     VmLineage = 178 / 0: "`vm lineage`: a copy of the id of the incarnation that saved the image this one started from, or nil (an image from genesis).",
     VmGenesisImage = 180 / 3: "`genesisImageFrom: root replacing: pairs keepingSources: keep`: a genesis image of what `root` reaches, as a ByteArray: `root` is its entry (role 32); a reference to the first object of each pair in the flat Array `pairs` is written as the second; no message loop, platform template, restore handler or incarnation; without `keep` (true), no method or class-header sources. The running program is not disturbed (EURASIA_BUILD_AND_DEPLOY_DESIGN_2026-11-21.md, section 4.3).",
     VmDeliverImage = 181 / 2: "`deliverImage: bytes named: name`: hands a genesis image (a ByteArray) to the host to keep as `name` (a String); the web page runs genesis on it and keeps the base image with its saved images; a host without that keeps nothing. Answers the receiver (build and deploy design, section 2.5).",
+    VmReclassify = 183 / 2: "`vm reclassify: object as: class`: a one-command commit of `changeObjectClass` (`reflection-semantics.tex`; operation list, section 4): `object`'s class becomes `class`, and its layout is reconciled: the slots of every mixin application both class chains share keep their values, the others start as nil. Answers `object`. `#wrongKind: 1` if `object` is not an ordinary object (Regular, and not frozen, a value, shared, or an Alien, far reference or expat); `#wrongKind: 2` if `class` is not a class whose instances are ordinary objects, or a running activation on `object` would lose its current class.",
     VmReleaseExpat = 182 / 1: "`vm releaseExpat: object`: the host can no longer reach `object` through its expat (FFI design; expat lifetime design, section 3.3): a call through it from then on fails in the host, and the expat no longer keeps `object` alive. Its number is not reused. Answers whether `object` was an expat of the running actor.",
     VmSaveImage = 179 / 1: "`saveImage: name`: a checkpoint at the next safepoint with no host operation under way, handed to the host to save under `name` (a String); the restore handler (role 40) is then sent `imageSaved`, in a turn of its own. Answers the receiver.",
     ClosureIn = 173 / 4: "`newClosureIn: activation initialBCI: bci numArgs: n numCopied: c`, for the Simulator (psoup's primitive 69): a closure defined by the activation, its body at bytecode position `bci` (from 1), with `c` copied values, nil until set.",
@@ -689,6 +690,9 @@ pub enum Outcome {
     /// `vm allInstancesOf:`: the interpreter walks from the roots and
     /// answers them.
     AllInstances(Value),
+    /// `vm reclassify:as:`: the interpreter changes the object's class
+    /// and reconciles its layout.
+    Reclassify(Value, Value),
     /// Release the argument's expat (`vm releaseExpat:`), answering
     /// whether there was one.
     ReleaseExpat(Value),
@@ -790,6 +794,8 @@ pub struct NativeContext<'a> {
     pub roles: &'a Roles,
     /// The host.
     pub host: &'a mut dyn Host,
+    /// The program's clock.
+    pub clock: &'a mut crate::host::Clock,
     /// The running actor's heap, where allocations go.
     pub space: Space,
 }
@@ -2037,6 +2043,7 @@ pub fn invoke(
         },
         Native::VmAllInstancesOf => Outcome::AllInstances(arg(0)),
         Native::VmReleaseExpat => Outcome::ReleaseExpat(arg(0)),
+        Native::VmReclassify => Outcome::Reclassify(arg(0), arg(1)),
         Native::ClosureIn => {
             if ctx.heap.activation(arg(0)).is_none() {
                 return Outcome::Fail(Reason::WrongKind(1));
@@ -2465,7 +2472,7 @@ pub fn invoke(
             None => Outcome::Fail(Reason::WrongKind(1)),
         },
         Native::VmMonotonicNanos => {
-            let t = ctx.host.monotonic_nanos();
+            let t = ctx.clock.now(ctx.host);
             Outcome::Answer(ctx.integer(BigInt::from_i128(i128::from(t))))
         }
         Native::ObjectPerformWithArguments => {
