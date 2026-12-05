@@ -114,14 +114,15 @@ cat "$OUT/speed.txt"
 tail -1 "$OUT/speed.txt" | grep -qx done || { echo "the speed probe failed"; exit 1; }
 echo "== the Hopscotch fork: SceneLayout and HopscotchForScenes, headless (steps 1 to 6)"
 package EastasiaSceneLayoutProbeApp.ns layout "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns"
-package EastasiaHopscotchProbeApp.ns hopscotch "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchInteractionProbeApp.ns interaction "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchScrollProbeApp.ns scroll "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchShellProbeApp.ns shell "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchTilingProbeApp.ns tiling "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchTextProbeApp.ns text "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaTodoMVCProbeApp.ns todo "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/HopscotchForScenes.ns" "$NEWSPEAK/TodoMVC.ns"
-for app in layout hopscotch interaction scroll shell tiling text todo; do
+package EastasiaHopscotchProbeApp.ns hopscotch "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchInteractionProbeApp.ns interaction "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchScrollProbeApp.ns scroll "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchShellProbeApp.ns shell "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchTilingProbeApp.ns tiling "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchTextProbeApp.ns text "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaTodoMVCProbeApp.ns todo "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns" "$NEWSPEAK/TodoMVC.ns"
+package EastasiaHopscotchHelpProbeApp.ns help "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+for app in layout hopscotch interaction scroll shell tiling text todo help; do
   EASTASIA_JIT=0 "$EA" "$OUT/$app.eus" > "$OUT/$app.txt" 2>&1 || true
   EASTASIA_JIT=1 EASTASIA_JIT_WAIT=1 "$EA" "$OUT/$app.eus" > "$OUT/$app-compiled.txt" 2>&1 || true
   "$EU" "$OUT/$app.eus" > "$OUT/$app-eurasia.txt" 2>&1 || true
@@ -131,13 +132,13 @@ for app in layout hopscotch interaction scroll shell tiling text todo; do
   done
 done
 echo "== the Hopscotch fork in native windows (steps 1 to 6)"
-package EastasiaHopscotchWindowProbeApp.ns hopscotch-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchInteractionWindowProbeApp.ns interaction-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchScrollWindowProbeApp.ns scroll-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchShellWindowProbeApp.ns shell-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchTilingWindowProbeApp.ns tiling-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaHopscotchTextWindowProbeApp.ns text-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns"
-package EastasiaTodoMVCWindowProbeApp.ns todo-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/HopscotchForScenes.ns" "$NEWSPEAK/TodoMVC.ns"
+package EastasiaHopscotchWindowProbeApp.ns hopscotch-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchInteractionWindowProbeApp.ns interaction-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchScrollWindowProbeApp.ns scroll-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchShellWindowProbeApp.ns shell-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchTilingWindowProbeApp.ns tiling-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaHopscotchTextWindowProbeApp.ns text-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns"
+package EastasiaTodoMVCWindowProbeApp.ns todo-window "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns" "$NEWSPEAK/TodoMVC.ns"
 for app in hopscotch-window interaction-window scroll-window shell-window tiling-window text-window todo-window; do
   EASTASIA_JIT=0 within 60 "$EA" --app "$OUT/$app.eus" > "$OUT/$app.txt" 2>&1 || true
   EASTASIA_JIT=1 EASTASIA_JIT_WAIT=1 within 60 "$EA" --app "$OUT/$app.eus" > "$OUT/$app-compiled.txt" 2>&1 || true

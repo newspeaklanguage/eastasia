@@ -30,6 +30,6 @@ cargo build -q --release -p eastasia-native
   "$NEWSPEAK/EastasiaTodoMVCApp.ns" "$P/Kernel.ns" "$P/platform/PrimordialSoup/Collections.ns" \
   "$NEWSPEAK/platform/Eurasia/Actors.ns" "$NEWSPEAK/platform/Eurasia/Runtime.ns" \
   "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" \
-  "$NEWSPEAK/HopscotchForScenes.ns" "$NEWSPEAK/TodoMVC.ns" "$OUT/todomvc-genesis.eus" > "$OUT/todomvc-package.log")
+  "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns" "$NEWSPEAK/TodoMVC.ns" "$OUT/todomvc-genesis.eus" > "$OUT/todomvc-package.log")
 (cd "$OUT" && "$EURASIA/target/release/eurasia" todomvc-genesis.eus todomvc.eus)
 exec "$EASTASIA/target/release/eastasia" --app "$OUT/todomvc.eus"

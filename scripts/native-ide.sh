@@ -1,0 +1,176 @@
+#!/bin/sh
+# Copyright (c) 2026-2027, Gilad Bracha. All rights reserved. Use of this source
+# code is governed by a BSD-style license that can be found in the LICENSE file.
+# The Newspeak IDE as a native application on Eastasia (newspeak/NATIVE_TEXT_EDITING_DESIGN_2026-12-03.md,
+# section 5.1, the native IDE track): HopscotchWebIDE on newspeak's NativeRuntime, its Hopscotch the
+# native fork (HopscotchForScenes). Built as eurasia/scripts/build.sh builds its applications (EurasiaBuild,
+# from newspeak/EurasiaBuildList.ns: the application native-ide, on EurasiaDeployment's
+# withMirrorsAndNativeHopscotch), but into target/native-ide here, so that Eurasia's own target/build is left
+# as it is; then started with eastasia --app. Builds Eurasia's VMs from the Eurasia checkout as it stands.
+#
+#   scripts/native-ide.sh            build, then run (until quit) in the current directory, where the IDE keeps
+#                                    its drafts repository (newspeak-ide-drafts); the checks below run in
+#                                    target/native-ide
+#   scripts/native-ide.sh build      build only
+#   scripts/native-ide.sh check      build, run for a while, and report how far the IDE got: N1 passes when
+#                                    HopscotchWebIDE's main:args: ran natively (whatever it then failed on);
+#                                    a picture of its window, 15 s in, is written to target/native-ide/home.png;
+#                                    CLICKS='--click=Workspaces ...' presses those labels first, 5 s apart
+#                                    (also --type=<text>, --command=<selector>, --expect=<label>; CLICKS is
+#                                    read with the shell's quoting: CLICKS="--click='Newspeak Source'")
+#   scripts/native-ide.sh workspace  N4: opens Workspaces, types 3+4, selects it, evaluates (Shift-Return's
+#                                    evaluate:), and passes only if the window then shows 7. With
+#                                    NEGATIVE=1 it leaves out the evaluation, and must then fail.
+#   scripts/native-ide.sh secrets    N3: NativeHost's secrets, in the Keychain (under ns_probe_, cleared before
+#                                    and after): EastasiaKeychainProbeApp, five checks.
+#   scripts/native-ide.sh drafts     N3: NativeHost's drafts repository, real git, in a fresh temporary
+#                                    repository: EastasiaDraftsProbeApp.
+#   scripts/native-ide.sh history    N3: accepts beWeak (as browse), opens its history, which must list the
+#                                    Baseline commit, and expands it (Make Live appears). With NEGATIVE=1 it
+#                                    does not accept, so there is no history, and must fail.
+#   scripts/native-ide.sh lastresort a handler of last resort that fails is entered once, and the VM goes on
+#                                    (EastasiaFailingHandlerProbeApp); without the guard it re-entered itself
+#                                    without end, and native IDEs ran away (2026-12-04).
+#   scripts/native-ide.sh browse     N5: Newspeak Source, Ducts, Duct, expands beWeak, edits it (the edit
+#                                    bar, ✓, appears) and accepts it (the bar goes); passes only if both are
+#                                    seen. With NEGATIVE=1 it does not accept, and must then fail. The
+#                                    accepted method lives in that run's image only; no file is written.
+set -eu
+CALLER=$(pwd) # where the IDE runs (scripts/native-ide.sh run): its drafts repository goes in newspeak-ide-drafts here
+cd "$(dirname "$0")/.."
+EASTASIA=$(pwd)
+EURASIA=$(cd "${EURASIA:-$EASTASIA/../eurasia}" && pwd)
+NEWSPEAK=$(cd "${NEWSPEAK:-$EASTASIA/../newspeak}" && pwd)
+PRIMORDIALSOUP=$(cd "${PRIMORDIALSOUP:-$EASTASIA/../primordialsoup}" && pwd)
+OUT=$EASTASIA/target/native-ide
+STAGE=$OUT/build-stage
+WASM=$EURASIA/target/wasm32-unknown-unknown/release/eurasia_web.wasm
+mkdir -p "$OUT" "$STAGE"
+APP_PID=''
+trap '[ -n "$APP_PID" ] && kill -9 "$APP_PID" 2>/dev/null' EXIT INT TERM
+run_app() { # seconds, then eastasia's arguments after --app base.eus: run the IDE in $OUT for that long, then stop it
+  # exec, so that $! is eastasia itself, not a subshell (killing a subshell left eastasia running: 2026-12-04, 16
+  # leaked IDEs, six of them runaways at 34-48 GB, exhausted memory and the kernel panicked). Its resident memory is
+  # watched: past MAX_MB (4096) it is killed and the run fails.
+  secs=$1; shift
+  ( cd "$OUT" && exec "$EASTASIA/target/release/eastasia" --app "$OUT/native-ide/base.eus" "$@" ) > "$OUT/run.txt" 2>&1 &
+  APP_PID=$!
+  t=0; peak=0; over=''
+  while [ "$t" -lt "$secs" ] && kill -0 "$APP_PID" 2>/dev/null; do
+    sleep 1; t=$((t + 1))
+    rss=$(ps -o rss= -p "$APP_PID" 2>/dev/null | tr -d ' ')
+    [ -n "$rss" ] && [ "$rss" -gt "$peak" ] && peak=$rss
+    if [ -n "$rss" ] && [ "$rss" -gt $(( ${MAX_MB:-4096} * 1024 )) ]; then over=$t; break; fi
+  done
+  kill "$APP_PID" 2>/dev/null; sleep 1; kill -9 "$APP_PID" 2>/dev/null; wait "$APP_PID" 2>/dev/null
+  APP_PID=''
+  echo "memory: peak $((peak / 1024)) MB over ${t}s" >> "$OUT/run.txt"
+  [ -z "$over" ] && return 0
+  echo "FAILED: eastasia passed ${MAX_MB:-4096} MB after ${over}s, and was killed"; exit 1
+}
+probe() { # app, image, label: package a NativeHost probe as scene.sh packages its probes, run it on Eastasia
+  PACKAGER=$EASTASIA/target/ffi/EurasiaPackager.vfuel
+  [ -f "$PACKAGER" ] || { echo "no $PACKAGER: run scripts/scene.sh once first"; exit 1; }
+  P=$PRIMORDIALSOUP/newspeak
+  (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
+  cargo build -q --release -p eastasia-native
+  (cd "$EURASIA" && "$PRIMORDIALSOUP/out/ReleaseX64/primordialsoup" "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" \
+    kernel/natives.tsv "$NEWSPEAK/$1" "$P/Kernel.ns" "$P/platform/PrimordialSoup/Collections.ns" \
+    "$NEWSPEAK/platform/Eurasia/Actors.ns" "$NEWSPEAK/platform/Eurasia/Runtime.ns" "$NEWSPEAK/platform/Eurasia/NativeHost.ns" \
+    "$OUT/$2-genesis.eus" > "$OUT/$2-package.log")
+  (cd "$OUT" && "$EURASIA/target/release/eurasia" "$2-genesis.eus" "$2.eus")
+  "$EASTASIA/target/release/eastasia" "$OUT/$2.eus" > "$OUT/$2.txt" 2>&1 || true
+  grep -E "^(ok|FAILED)" "$OUT/$2.txt"
+  [ "$(tail -1 "$OUT/$2.txt")" = done ] && { echo "ok: N3, $3"; exit 0; }
+  echo "FAILED: $3"; grep -v "^ok" "$OUT/$2.txt" | head -12; exit 1
+}
+# N3: NativeHost's secrets (Keychain) and settings; its drafts repository (real git).
+[ "${1:-run}" = secrets ] && probe EastasiaKeychainProbeApp.ns keychain "secrets in the Keychain, settings in the image"
+[ "${1:-run}" = drafts ] && probe EastasiaDraftsProbeApp.ns drafts "the drafts repository in real git"
+# A handler of last resort that fails is not re-entered (Actors MessageLoop unhandledException:from:; 2026-12-04).
+[ "${1:-run}" = lastresort ] && probe EastasiaFailingHandlerProbeApp.ns lastresort "a failing handler of last resort is entered once"
+echo "== the VMs"
+(cd "$EURASIA" && cargo build -q --release -p eurasia-native && cargo build -q --release -p eurasia-web --target wasm32-unknown-unknown)
+cargo build -q --release -p eastasia-native
+echo "== EurasiaBuild's image"
+(cd "$EURASIA" && python3 scripts/tool-image.py "$NEWSPEAK/EurasiaBuild.ns" "$NEWSPEAK/platform/Eurasia/EurasiaPackager.ns" \
+  "$NEWSPEAK/platform/Eurasia/EurasiaNatives.ns" "$NEWSPEAK/EurasiaDeployment.ns" "$STAGE" > /dev/null)
+echo "== stamping BuildInfo"
+NS_SHA=$(git -C "$NEWSPEAK" rev-parse --short HEAD 2>/dev/null || echo unknown)
+NS_DATE=$(git -C "$NEWSPEAK" show -s --format=%cs HEAD 2>/dev/null || echo unknown)
+VM_SHA=$(git -C "$EASTASIA" rev-parse --short HEAD 2>/dev/null || echo unknown)
+DIRTY=''
+test -n "$(git -C "$NEWSPEAK" status --porcelain --untracked-files=no 2>/dev/null)$(git -C "$EASTASIA" status --porcelain --untracked-files=no 2>/dev/null)" && DIRTY=' (dirty)'
+BUILT=$(date -u +%Y-%m-%dT%H:%MZ)
+cat > "$OUT/BuildInfo.ns" <<NSEOF
+Newspeak3
+'Root'
+class BuildInfo packageUsing: manifest = (
+	(* Build stamp -- GENERATED by eastasia/scripts/native-ide.sh for this build; not tracked. *)
+) (
+) : (
+	public builtAt = (
+		^'${BUILT}'
+	)
+	public dirty = (
+		^'${DIRTY}'
+	)
+	public version = (
+		^'${NS_SHA} ${NS_DATE}, VM Eastasia ${VM_SHA}'
+	)
+)
+NSEOF
+echo "== packaging (native-ide)"
+rm -f "$OUT/native-ide.genesis.eus"
+(cd "$EURASIA" && EURASIA_JIT=1 node web/run-node.mjs "$WASM" "$STAGE/base.eus" \
+  "$NEWSPEAK" "$PRIMORDIALSOUP" "$EURASIA" "$OUT/BuildInfo.ns" "$OUT" native-ide) | tee "$OUT/build.log"
+[ -f "$OUT/native-ide.genesis.eus" ] || { echo "nothing was packaged; see $OUT/build.log"; exit 1; }
+echo "== genesis"
+mkdir -p "$OUT/native-ide"
+(cd "$OUT/native-ide" && "$EURASIA/target/release/eurasia" "$OUT/native-ide.genesis.eus" base.eus)
+echo "native-ide: $OUT/native-ide/base.eus"
+[ "${1:-run}" = build ] && exit 0
+if [ "${1:-run}" = workspace ]; then
+  rm -f "$OUT/home.png"
+  EVALUATE="--command=evaluate:"; [ "${NEGATIVE:-0}" = 1 ] && EVALUATE=""
+  run_app ${CHECK_SECONDS:-50} --picture="$OUT/home.png" \
+    --click=Workspaces --type=3+4 --command=selectAll: $EVALUATE --expect=7
+  [ -f "$OUT/home.png" ] && echo "picture: $OUT/home.png"
+  grep -q "^expect 7: true" "$OUT/run.txt" && { echo "ok: N4, 3+4 evaluated to 7 in a native workspace"; exit 0; }
+  echo "FAILED: no 7 after evaluating 3+4"; grep -E "^(click|typed|command|expect)|Exception" "$OUT/run.txt"; exit 1
+fi
+if [ "${1:-run}" = browse ]; then
+  rm -f "$OUT/home.png"
+  ACCEPT="--command=accept:"; [ "${NEGATIVE:-0}" = 1 ] && ACCEPT=""
+  run_app ${CHECK_SECONDS:-90} --picture="$OUT/home.png" \
+    "--click=Newspeak Source" --click=Ducts --click=Duct --click=beWeak --command=moveToEndOfDocument: \
+    --command=moveUp: --command=moveToEndOfLine: "--type= (* native *)" --expect=✓ $ACCEPT --expect=✓
+  [ -f "$OUT/home.png" ] && echo "picture: $OUT/home.png"
+  [ "$(grep "^expect ✓:" "$OUT/run.txt" | tr '\n' ' ')" = "expect ✓: true expect ✓: false " ] && {
+    echo "ok: N5, a method edited and accepted in a native class browser"; exit 0; }
+  echo "FAILED: no edit, or no accept"; grep -E "^(click|typed|command|expect)|Exception" "$OUT/run.txt"; exit 1
+fi
+if [ "${1:-run}" = history ]; then
+  rm -f "$OUT/home.png"; rm -rf "$OUT/newspeak-ide-drafts"
+  ACCEPT="--command=accept:"; [ "${NEGATIVE:-0}" = 1 ] && ACCEPT=""
+  run_app ${CHECK_SECONDS:-105} --picture="$OUT/home.png" \
+    "--click=Newspeak Source" --click=Ducts --click=Duct --click=beWeak --command=moveToEndOfDocument: \
+    --command=moveUp: --command=moveToEndOfLine: "--type= (* native *)" $ACCEPT "--click=☰@beWeak" \
+    "--expect=Baseline: Ducts" "--click=▸@Baseline: Ducts" "--expect=Make Live"
+  [ -f "$OUT/home.png" ] && echo "picture: $OUT/home.png"
+  grep -q "Exception" "$OUT/run.txt" || [ "$(grep "^expect" "$OUT/run.txt" | tr '\n' ' ')" != "expect Baseline: Ducts: true expect Make Live: true " ] || {
+    echo "ok: N3, an Accept's history read back from the drafts repository in real git"; exit 0; }
+  echo "FAILED: no history"; grep -E "^(click|typed|command|expect)|Exception" "$OUT/run.txt"; exit 1
+fi
+if [ "${1:-run}" = check ]; then
+  rm -f "$OUT/home.png"
+  eval "set -- ${CLICKS:-}"
+  run_app ${CHECK_SECONDS:-40} --picture="$OUT/home.png" "$@"
+  [ -f "$OUT/home.png" ] && echo "picture: $OUT/home.png"
+  echo "-- first failure, if any:"; grep -m1 -E "Exception|failed|Unhandled" "$OUT/run.txt" || echo "(none)"
+  grep -q "HopscotchWebIDE main:args:" "$OUT/run.txt" && { echo "ok: N1, HopscotchWebIDE's main:args: ran natively"; exit 0; }
+  grep -q "Exception\|Unhandled" "$OUT/run.txt" || { echo "ok: ran without failing"; exit 0; }
+  echo "FAILED: the IDE did not reach main:args:"; cat "$OUT/run.txt"; exit 1
+fi
+echo "== running (quit it to end)"
+cd "$CALLER" && exec "$EASTASIA/target/release/eastasia" --app "$OUT/native-ide/base.eus"
