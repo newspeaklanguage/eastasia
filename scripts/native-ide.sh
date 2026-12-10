@@ -12,6 +12,8 @@
 #                                    its drafts repository (newspeak-ide-drafts); the checks below run in
 #                                    target/native-ide
 #   scripts/native-ide.sh build      build only
+#   SKIP_VMS=1 (any mode)            use the VMs as they are, not built by cargo first (while another session's
+#                                    VM checks run on them)
 #   scripts/native-ide.sh check      build, run for a while, and report how far the IDE got: N1 passes when
 #                                    HopscotchWebIDE's main:args: ran natively (whatever it then failed on);
 #                                    a picture of its window, 15 s in, is written to target/native-ide/home.png;
@@ -31,6 +33,8 @@
 #   scripts/native-ide.sh lastresort a handler of last resort that fails is entered once, and the VM goes on
 #                                    (EastasiaFailingHandlerProbeApp); without the guard it re-entered itself
 #                                    without end, and native IDEs ran away (2026-12-04).
+#   scripts/native-ide.sh restore    N3: evaluates 3+4 in a workspace and saves the image (⤓), then starts a new
+#                                    process from it, which must show the workspace with its 7.
 #   scripts/native-ide.sh browse     N5: Newspeak Source, Ducts, Duct, expands beWeak, edits it (the edit
 #                                    bar, ✓, appears) and accepts it (the bar goes); passes only if both are
 #                                    seen. With NEGATIVE=1 it does not accept, and must then fail. The
@@ -42,18 +46,22 @@ EASTASIA=$(pwd)
 EURASIA=$(cd "${EURASIA:-$EASTASIA/../eurasia}" && pwd)
 NEWSPEAK=$(cd "${NEWSPEAK:-$EASTASIA/../newspeak}" && pwd)
 PRIMORDIALSOUP=$(cd "${PRIMORDIALSOUP:-$EASTASIA/../primordialsoup}" && pwd)
+# Where the IDE finds its images (HopscotchForScenes imageDirectories): the newspeak checkout holds their files.
+export NEWSPEAK_IMAGES="${NEWSPEAK_IMAGES:-$NEWSPEAK}"
+# Where documents not yet loaded are read from (NativeHost FolderFetcher), with no network natively: web/docs beside the checkout.
+export NEWSPEAK_DOCUMENTS="${NEWSPEAK_DOCUMENTS:-$(dirname "$NEWSPEAK")/docs}"
 OUT=$EASTASIA/target/native-ide
 STAGE=$OUT/build-stage
 WASM=$EURASIA/target/wasm32-unknown-unknown/release/eurasia_web.wasm
 mkdir -p "$OUT" "$STAGE"
 APP_PID=''
-trap '[ -n "$APP_PID" ] && kill -9 "$APP_PID" 2>/dev/null' EXIT INT TERM
+trap '[ -n "$APP_PID" ] && kill -9 "$APP_PID" 2>/dev/null || true' EXIT INT TERM
 run_app() { # seconds, then eastasia's arguments after --app base.eus: run the IDE in $OUT for that long, then stop it
   # exec, so that $! is eastasia itself, not a subshell (killing a subshell left eastasia running: 2026-12-04, 16
   # leaked IDEs, six of them runaways at 34-48 GB, exhausted memory and the kernel panicked). Its resident memory is
   # watched: past MAX_MB (4096) it is killed and the run fails.
   secs=$1; shift
-  ( cd "$OUT" && exec "$EASTASIA/target/release/eastasia" --app "$OUT/native-ide/base.eus" "$@" ) > "$OUT/run.txt" 2>&1 &
+  ( cd "$OUT" && exec "$EASTASIA/target/release/eastasia" --app "${IMAGE:-$OUT/native-ide/base.eus}" "$@" ) > "$OUT/run.txt" 2>&1 &
   APP_PID=$!
   t=0; peak=0; over=''
   while [ "$t" -lt "$secs" ] && kill -0 "$APP_PID" 2>/dev/null; do
@@ -62,7 +70,8 @@ run_app() { # seconds, then eastasia's arguments after --app base.eus: run the I
     [ -n "$rss" ] && [ "$rss" -gt "$peak" ] && peak=$rss
     if [ -n "$rss" ] && [ "$rss" -gt $(( ${MAX_MB:-4096} * 1024 )) ]; then over=$t; break; fi
   done
-  kill "$APP_PID" 2>/dev/null; sleep 1; kill -9 "$APP_PID" 2>/dev/null; wait "$APP_PID" 2>/dev/null
+  kill "$APP_PID" 2>/dev/null || true; sleep 1; kill -9 "$APP_PID" 2>/dev/null || true
+  wait "$APP_PID" 2>/dev/null || true # its status is the kill's: not a failure (set -e)
   APP_PID=''
   echo "memory: peak $((peak / 1024)) MB over ${t}s" >> "$OUT/run.txt"
   [ -z "$over" ] && return 0
@@ -89,9 +98,13 @@ probe() { # app, image, label: package a NativeHost probe as scene.sh packages i
 [ "${1:-run}" = drafts ] && probe EastasiaDraftsProbeApp.ns drafts "the drafts repository in real git"
 # A handler of last resort that fails is not re-entered (Actors MessageLoop unhandledException:from:; 2026-12-04).
 [ "${1:-run}" = lastresort ] && probe EastasiaFailingHandlerProbeApp.ns lastresort "a failing handler of last resort is entered once"
-echo "== the VMs"
-(cd "$EURASIA" && cargo build -q --release -p eurasia-native && cargo build -q --release -p eurasia-web --target wasm32-unknown-unknown)
-cargo build -q --release -p eastasia-native
+if [ "${SKIP_VMS:-0}" = 1 ]; then
+  echo "== the VMs: not built (SKIP_VMS=1), used as they are"
+else
+  echo "== the VMs"
+  (cd "$EURASIA" && cargo build -q --release -p eurasia-native && cargo build -q --release -p eurasia-web --target wasm32-unknown-unknown)
+  cargo build -q --release -p eastasia-native
+fi
 echo "== EurasiaBuild's image"
 (cd "$EURASIA" && python3 scripts/tool-image.py "$NEWSPEAK/EurasiaBuild.ns" "$NEWSPEAK/platform/Eurasia/EurasiaPackager.ns" \
   "$NEWSPEAK/platform/Eurasia/EurasiaNatives.ns" "$NEWSPEAK/EurasiaDeployment.ns" "$STAGE" > /dev/null)
@@ -161,6 +174,22 @@ if [ "${1:-run}" = history ]; then
   grep -q "Exception" "$OUT/run.txt" || [ "$(grep "^expect" "$OUT/run.txt" | tr '\n' ' ')" != "expect Baseline: Ducts: true expect Make Live: true " ] || {
     echo "ok: N3, an Accept's history read back from the drafts repository in real git"; exit 0; }
   echo "FAILED: no history"; grep -E "^(click|typed|command|expect)|Exception" "$OUT/run.txt"; exit 1
+fi
+if [ "${1:-run}" = restore ]; then
+  rm -f "$OUT/Newspeak IDE"*.eus "$OUT/home.png"
+  run_app ${CHECK_SECONDS:-60} --click=Workspaces --type=3+4 --command=selectAll: --command=evaluate: --expect=7 "--click=⤓"
+  SAVED=$(sed -n 's/^alert: Saved the image in \(.*\.eus\)\. .*/\1/p' "$OUT/run.txt")
+  grep -q "^expect 7: true" "$OUT/run.txt" && [ -n "$SAVED" ] && [ -f "$SAVED" ] || {
+    echo "FAILED: no image saved"; grep -E "^(click|expect|alert)|Exception" "$OUT/run.txt"; exit 1; }
+  echo "saved: $SAVED"
+  mv "$OUT/run.txt" "$OUT/run-saving.txt"
+  IMAGE="$SAVED" run_app ${CHECK_SECONDS:-45} --picture="$OUT/home.png" --expect=7
+  [ -f "$OUT/home.png" ] && echo "picture: $OUT/home.png"
+  # The 7 is in the scene whether or not a window shows it (the image keeps the boxes); the picture, taken from the
+  # new process's own view, is what shows that the window was opened again.
+  [ -f "$OUT/home.png" ] && grep -q "^expect 7: true" "$OUT/run.txt" && ! grep -q "Exception\|failed" "$OUT/run.txt" && {
+    echo "ok: N3, an image saved natively starts again in a new process as it was saved"; exit 0; }
+  echo "FAILED: the restored image does not show the workspace"; grep -E "^(click|expect)|Exception|failed" "$OUT/run.txt"; exit 1
 fi
 if [ "${1:-run}" = check ]; then
   rm -f "$OUT/home.png"
