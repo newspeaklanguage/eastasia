@@ -416,6 +416,7 @@ fn run(args: &[String]) -> Result<ExitCode, ExitCode> {
     vm.set_extra_collections(extra_collections());
     vm.set_jit_threshold(jit_threshold());
     vm.set_jit_wait(std::env::var_os("EASTASIA_JIT_WAIT").is_some());
+    vm.set_step_callbacks(std::env::var_os("EASTASIA_STEP_CALLBACKS").is_some());
     vm.set_jit_lag(jit_lag());
     vm.set_jit_profile(std::env::var_os("EASTASIA_JIT_PROFILE").is_some());
     vm.set_nursery_budget(
@@ -604,6 +605,7 @@ fn record(args: &[String]) -> Result<ExitCode, ExitCode> {
     vm.set_extra_collections(extra_collections());
     vm.set_jit_threshold(jit_threshold());
     vm.set_jit_wait(std::env::var_os("EASTASIA_JIT_WAIT").is_some());
+    vm.set_step_callbacks(std::env::var_os("EASTASIA_STEP_CALLBACKS").is_some());
     vm.set_jit_lag(jit_lag());
     vm.set_jit_profile(std::env::var_os("EASTASIA_JIT_PROFILE").is_some());
     let mut log = Log {
@@ -673,6 +675,7 @@ fn replay_log(args: &[String]) -> Result<ExitCode, ExitCode> {
     vm.set_extra_collections(extra_collections());
     vm.set_jit_threshold(jit_threshold());
     vm.set_jit_wait(std::env::var_os("EASTASIA_JIT_WAIT").is_some());
+    vm.set_step_callbacks(std::env::var_os("EASTASIA_STEP_CALLBACKS").is_some());
     vm.set_jit_lag(jit_lag());
     vm.set_jit_profile(std::env::var_os("EASTASIA_JIT_PROFILE").is_some());
     let report = replay(&mut vm, &log, position, restored, Some(echo));

@@ -587,6 +587,15 @@ pub struct Vm {
     /// Whether the innermost callback runs with no turn under it (see
     /// [`Vm::run_callback_frames`]).
     callback_idle: bool,
+    /// The frames the fast loop must not run: those under the callback it
+    /// is running (0 outside one, and for a callback with none under it).
+    /// [`Vm::run_simple`] goes back to its caller when no frame is left
+    /// above this many; compiled code never runs a frame under the one it
+    /// was entered for.
+    frame_floor: usize,
+    /// Callbacks run by `step`, one instruction at a time and never
+    /// compiled, as they did before 2026-12-09 (a measurement).
+    step_callbacks: bool,
     /// Commits so far (`vm programVersion`).
     program_version: u64,
     /// The checkpoint policy (`vm checkpointPolicy:`): a checkpoint at the
@@ -615,6 +624,13 @@ pub struct Vm {
     /// [`Host::released`]. Not part of a checkpoint: a restore kills every
     /// Alien.
     host_references: alloc::collections::BTreeSet<u32>,
+    /// The receivers, arguments and fixed answers of the host calls under
+    /// way, innermost last. A call may run callbacks, and so collections:
+    /// these are roots until it returns, so that they move with their
+    /// objects, and an Alien among them keeps its reference from being
+    /// reported released while the host is using the object. Empty
+    /// outside a host call, so no checkpoint sees it.
+    in_flight: Vec<Value>,
     /// The global lookup cache. It holds references, so it is cleared
     /// whenever objects move or are forwarded (a collection, a commit) and
     /// whenever a method or mixin is written; like psoup's, it is not
@@ -788,6 +804,8 @@ impl Vm {
             clock: Clock::default(),
             callback_depth: 0,
             callback_idle: false,
+            frame_floor: 0,
+            step_callbacks: false,
             program_version: 0,
             checkpoint_every: 0,
             last_checkpoint: 0,
@@ -797,6 +815,7 @@ impl Vm {
             safepoint_at: 0,
             incarnation_pending: false,
             host_references: alloc::collections::BTreeSet::new(),
+            in_flight: Vec::new(),
             lookup_cache: alloc::vec![None; LOOKUP_CACHE_SIZE],
             small_lineage: UNKNOWN_LINEAGE,
             feedback_epoch: 0,
@@ -1401,6 +1420,9 @@ impl Vm {
         for v in &mut self.stack {
             *v = fwd.forward(*v);
         }
+        for v in &mut self.in_flight {
+            *v = fwd.forward(*v);
+        }
         for f in &mut self.frames {
             f.method = fwd.forward(f.method);
             f.receiver = fwd.forward(f.receiver);
@@ -1627,6 +1649,7 @@ impl Vm {
         }
         roots.extend(self.expats.iter().map(|&(c, _)| c));
         roots.extend(self.symbols.values().copied());
+        roots.extend(self.in_flight.iter().copied());
         roots
     }
 
@@ -2176,6 +2199,12 @@ impl Vm {
             self.jit = crate::jit::Jit::new().map(alloc::boxed::Box::new);
         }
         self.jit_threshold = if self.jit.is_some() { threshold } else { 0 };
+    }
+
+    /// Whether callbacks run by `step` (a measurement: how they ran
+    /// before they ran as turns do).
+    pub fn set_step_callbacks(&mut self, step: bool) {
+        self.step_callbacks = step;
     }
 
     /// Whether the VM waits for each method's code where it asks for it
@@ -4883,7 +4912,18 @@ impl Vm {
                         }
                     }
                 }
+                // The call may run callbacks, which may collect: what it
+                // was given stays reachable, and is read back afterwards
+                // from where the collector keeps it up to date.
+                let mark = self.in_flight.len();
+                self.in_flight.push(receiver);
+                self.in_flight.extend(args.iter().copied());
+                self.in_flight.extend(answer);
                 let result = host.host_operation(op, r, &host_args, self);
+                let mut held = self.in_flight.split_off(mark).into_iter();
+                let receiver = held.next().expect("pushed");
+                let args: Vec<Value> = held.by_ref().take(args.len()).collect();
+                let answer = answer.and(held.next());
                 match result {
                     Ok(v) => {
                         let v = match answer {
@@ -6569,13 +6609,16 @@ impl Vm {
         if self.activate(method, 1, host)?.is_some() {
             return Err(VmError::Malformed("a callback exited"));
         }
-        // A callback with no turn under it (an event from the page while
-        // the VM is idle) runs as a turn does: the fast loop, compiled code
-        // where the host runs it. One inside a turn steps, so as never to
-        // run past its own frames.
+        // A callback runs as a turn does: the fast loop, and compiled code,
+        // neither of which runs a frame under `base` (`frame_floor`). An
+        // application whose turn sits in the host's event loop
+        // (NSApplication run) does all its work in callbacks with that
+        // turn's frames under them. Under a step limit it steps.
         let idle = base == 0 && self.step_limit.is_none();
         let was_idle = core::mem::replace(&mut self.callback_idle, idle);
+        let floor = core::mem::replace(&mut self.frame_floor, base);
         let ran = self.run_callback_frames(base, idle, host);
+        self.frame_floor = floor;
         self.callback_idle = was_idle;
         ran?;
         let answer = self
@@ -6591,8 +6634,10 @@ impl Vm {
         Ok((pair[0] == self.roles.get(Role::True), pair[1]))
     }
 
-    /// Runs the frames above `base` (a callback's) to their end: by `step`,
-    /// or (`idle`: no frame under them) as the event loop runs a turn.
+    /// Runs the frames above `base` (a callback's) to their end, as the
+    /// event loop runs a turn, or by `step` under a step limit. `idle`: no
+    /// frame is under them, so the host is polled for an interrupt, which
+    /// then has no host call to unwind through.
     fn run_callback_frames(
         &mut self,
         base: usize,
@@ -6600,7 +6645,7 @@ impl Vm {
         host: &mut dyn Host,
     ) -> Result<(), VmError> {
         while self.frames.len() > base {
-            if !idle {
+            if self.step_limit.is_some() || self.step_callbacks {
                 if self.gc_due() {
                     self.scheduled_collection(host);
                 }
@@ -6625,9 +6670,25 @@ impl Vm {
             self.interrupt_countdown -= 1;
             if self.interrupt_countdown == 0 {
                 self.interrupt_countdown = INTERRUPT_INTERVAL;
-                if host.interrupted() {
+                if idle && host.interrupted() {
                     return Err(VmError::Interrupted);
                 }
+            }
+            // As in the event loop: compiled code for the top frame, while
+            // the machine's stack has room under the compiled code and the
+            // host call this callback came through.
+            if self.jit_threshold != 0
+                && self.jit_depth < MAX_JIT_DEPTH
+                && (self.jit_depth == 0 || self.jit_regs.room != 0)
+                && let Some((code, ip, depth)) = self.compiled_entry()
+            {
+                self.enter_compiled(code, ip, depth, host);
+                match self.jit_stop.take() {
+                    None => {}
+                    Some(Ok(_)) => return Err(VmError::Malformed("a callback exited")),
+                    Some(Err(e)) => return Err(e),
+                }
+                continue;
             }
             if let Step::Done(_) = self.run_simple(host, false)? {
                 return Err(VmError::Malformed("a callback exited"));
@@ -7363,7 +7424,7 @@ impl Vm {
             // when it has something to do (no frame left, a collection or
             // checkpoint that can be due, the countdown's poll); otherwise
             // count the instruction down here and go on.
-            if self.frames.is_empty()
+            if self.frames.len() <= self.frame_floor
                 || self.heap.allocation_counter() >= self.safepoint_at
                 || self.interrupt_countdown == 1
             {
