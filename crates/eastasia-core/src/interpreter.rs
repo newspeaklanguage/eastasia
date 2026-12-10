@@ -1600,12 +1600,11 @@ impl Vm {
         ] {
             roles.set(role, nil);
         }
-        let roots: Vec<Value> = roles.pairs().map(|(_, v)| v).collect();
-        let (fwd, _) = heap.collect(&roots, nil);
-        let held: Vec<(Role, Value)> = roles.pairs().collect();
-        for (role, v) in held {
-            roles.set(role, fwd.forward(v));
-        }
+        // Sources go before the collection, so that the cut strings die
+        // with it, and so that the nil written is the copy's: the collection
+        // slides objects down, and the image writer puts every program
+        // object before nil, so nil moves whenever one of them dies (an
+        // application that reaches less than the running program).
         if !keep_sources {
             for v in heap.objects() {
                 if let Some(m) = heap.method(v) {
@@ -1628,6 +1627,12 @@ impl Vm {
                     }
                 }
             }
+        }
+        let roots: Vec<Value> = roles.pairs().map(|(_, v)| v).collect();
+        let (fwd, _) = heap.collect(&roots, nil);
+        let held: Vec<(Role, Value)> = roles.pairs().collect();
+        for (role, v) in held {
+            roles.set(role, fwd.forward(v));
         }
         (heap, roles)
     }
