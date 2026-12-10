@@ -218,6 +218,7 @@ natives! {
     VmGenesisImage = 180 / 3: "`genesisImageFrom: root replacing: pairs keepingSources: keep`: a genesis image of what `root` reaches, as a ByteArray: `root` is its entry (role 32); a reference to the first object of each pair in the flat Array `pairs` is written as the second; no message loop, platform template, restore handler or incarnation; without `keep` (true), no method or class-header sources. The running program is not disturbed (EURASIA_BUILD_AND_DEPLOY_DESIGN_2026-11-21.md, section 4.3).",
     VmDeliverImage = 181 / 2: "`deliverImage: bytes named: name`: hands a genesis image (a ByteArray) to the host to keep as `name` (a String); the web page runs genesis on it and keeps the base image with its saved images; a host without that keeps nothing. Answers the receiver (build and deploy design, section 2.5).",
     VmReclassify = 183 / 2: "`vm reclassify: object as: class`: a one-command commit of `changeObjectClass` (`reflection-semantics.tex`; operation list, section 4): `object`'s class becomes `class`, and its layout is reconciled: the slots of every mixin application both class chains share keep their values, the others start as nil. Answers `object`. `#wrongKind: 1` if `object` is not an ordinary object (Regular, and not frozen, a value, shared, or an Alien, far reference or expat); `#wrongKind: 2` if `class` is not a class whose instances are ordinary objects, or a running activation on `object` would lose its current class.",
+    VmAllClasses = 184 / 0: "`vm allClasses`: an Array of the classes (not metaclasses) that the roots strongly reach, cohort-wide, in the order they were made. It does not collect. One walk answers what `mixinApplicationsOf:` and `subclassesOf:` answer for every class at once, for a caller with many such questions (the atomic installer).",
     VmReleaseExpat = 182 / 1: "`vm releaseExpat: object`: the host can no longer reach `object` through its expat (FFI design; expat lifetime design, section 3.3): a call through it from then on fails in the host, and the expat no longer keeps `object` alive. Its number is not reused. Answers whether `object` was an expat of the running actor.",
     VmSaveImage = 179 / 1: "`saveImage: name`: a checkpoint at the next safepoint with no host operation under way, handed to the host to save under `name` (a String); the restore handler (role 40) is then sent `imageSaved`, in a turn of its own. Answers the receiver.",
     ClosureIn = 173 / 4: "`newClosureIn: activation initialBCI: bci numArgs: n numCopied: c`, for the Simulator (psoup's primitive 69): a closure defined by the activation, its body at bytecode position `bci` (from 1), with `c` copied values, nil until set.",
@@ -706,6 +707,9 @@ pub enum Outcome {
         /// Whether `target` is a mixin.
         by_mixin: bool,
     },
+    /// `vm allClasses`: the interpreter walks from the roots, as for
+    /// [`Outcome::ClassQuery`], and answers every class it finds.
+    AllClasses,
     /// `vm programVersion`.
     ProgramVersion,
     /// `vm checkpointNow`.
@@ -2123,6 +2127,7 @@ pub fn invoke(
             target: arg(0),
             by_mixin: false,
         },
+        Native::VmAllClasses => Outcome::AllClasses,
         Native::ClosureNumCopied => match ctx.heap.closure(arg(0)) {
             Some(c) => Outcome::Answer(small(c.copied().len() as i64)),
             None => Outcome::Fail(Reason::WrongKind(1)),

@@ -5048,33 +5048,30 @@ impl Vm {
                 }
             },
             Outcome::ClassQuery { target, by_mixin } => {
-                // Only the classes the roots strongly reach (Eastasia
-                // design, section 3.3): found by a walk, with no
-                // collection, so that the answer does not depend on what a
-                // collector has cleared. Classes only, as psoup's weak sets
-                // hold: every metaclass's superclass is Class, which is not
-                // a subclass relation.
-                let mut roots = self.roots();
-                roots.push(target);
                 let found: Vec<Value> = self
-                    .heap
-                    .canonical_order(&roots, true)
+                    .reachable_classes(Some(target))
                     .into_iter()
                     .filter(|&v| {
-                        self.heap.format(v) == Some(Format::Class)
-                            && self.heap.behavior(v).is_some_and(|b| {
-                                if by_mixin {
-                                    b.mixin() == target
-                                } else {
-                                    b.superclass() == target
-                                }
-                            })
+                        self.heap.behavior(v).is_some_and(|b| {
+                            if by_mixin {
+                                b.mixin() == target
+                            } else {
+                                b.superclass() == target
+                            }
+                        })
                     })
                     .collect();
-                // In the order the classes were made: each was numbered
-                // then (Eastasia design, section 3.3).
-                let mut found = found;
-                found.sort_by_key(|&v| self.heap.creation_number(v));
+                let array_class = self.roles.get(Role::ArrayClass);
+                let answer = self.heap.allocate(
+                    array_class,
+                    Space::Actor(self.current as u32),
+                    Body::Array(found),
+                );
+                self.stack.push(answer);
+                Ok(None)
+            }
+            Outcome::AllClasses => {
+                let found = self.reachable_classes(None);
                 let array_class = self.roles.get(Role::ArrayClass);
                 let answer = self.heap.allocate(
                     array_class,
@@ -6242,6 +6239,25 @@ impl Vm {
             self.lineages_changed(&touched);
         }
         Ok(())
+    }
+
+    /// The classes the roots strongly reach (Eastasia design, section
+    /// 3.3), with `extra` as one more root, in the order they were made
+    /// (each was numbered then): found by a walk, with no collection, so
+    /// that the answer does not depend on what a collector has cleared.
+    /// Classes only, as psoup's weak sets hold: every metaclass's
+    /// superclass is Class, which is not a subclass relation.
+    fn reachable_classes(&self, extra: Option<Value>) -> Vec<Value> {
+        let mut roots = self.roots();
+        roots.extend(extra);
+        let mut found: Vec<Value> = self
+            .heap
+            .canonical_order(&roots, true)
+            .into_iter()
+            .filter(|&v| self.heap.format(v) == Some(Format::Class))
+            .collect();
+        found.sort_by_key(|&v| self.heap.creation_number(v));
+        found
     }
 
     /// Forwards each object `map` names (by reference) to its value, in the
