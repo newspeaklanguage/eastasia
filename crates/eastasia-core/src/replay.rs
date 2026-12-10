@@ -924,6 +924,10 @@ impl Out {
                 self.u8(7);
                 self.sv(*n);
             }
+            HostValue::Bytes(b) => {
+                self.u8(8);
+                self.bytes(b);
+            }
         }
     }
     fn values(&mut self, vs: &[HostValue]) {
@@ -968,6 +972,7 @@ fn op_code(op: HostOp) -> u8 {
         HostOp::Apply => 5,
         HostOp::New => 6,
         HostOp::InstanceOf => 7,
+        HostOp::Bytes => 8,
     }
 }
 
@@ -1174,6 +1179,7 @@ impl Log {
                         5 => HostOp::Apply,
                         6 => HostOp::New,
                         7 => HostOp::InstanceOf,
+                        8 => HostOp::Bytes,
                         t => return Err(LogError(format!("unknown operation {t}"))),
                     },
                     receiver: i.u32()?,
@@ -1299,6 +1305,8 @@ impl<'a> In<'a> {
             // Since Eastasia's FFI (design, section 4); a log without it
             // reads as before, so the format keeps its version.
             7 => HostValue::Integer(self.sv()?),
+            // Since the bulk byte copy (native 185); likewise.
+            8 => HostValue::Bytes(self.byte_vec()?),
             t => return Err(LogError(format!("unknown host value {t}"))),
         })
     }
@@ -1352,6 +1360,7 @@ mod tests {
                         HostValue::Undefined,
                         HostValue::Integer(i64::MIN),
                         HostValue::Integer((1 << 53) + 1),
+                        HostValue::Bytes(alloc::vec![0, 255, 7]),
                     ],
                 },
                 Event::Callback {

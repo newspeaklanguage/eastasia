@@ -6338,6 +6338,10 @@ impl Vm {
         for v in self.symbols.values_mut() {
             *v = forward(*v);
         }
+        // A callback may commit while its host call is under way.
+        for v in &mut self.in_flight {
+            *v = forward(*v);
+        }
     }
 
     /// `vm reclassify: object as: class`, a one-command commit of the
@@ -6470,9 +6474,10 @@ impl Vm {
     }
 
     /// `v` as it crosses to the host (operation list, section 10): nil,
-    /// Booleans, Integers within 2^53, Floats and Strings by value, Aliens
-    /// as their references, closures as new expats owned by the running
-    /// actor; anything else fails with `#wrongKind: index`.
+    /// Booleans, Integers within 2^53, Floats and Strings by value,
+    /// ByteArrays as copies of their bytes, Aliens as their references,
+    /// closures as new expats owned by the running actor; anything else
+    /// fails with `#wrongKind: index`.
     fn marshal_out(&mut self, v: Value, index: u32) -> Result<HostValue, Reason> {
         if v == self.nil() {
             return Ok(HostValue::Null);
@@ -6500,6 +6505,9 @@ impl Vm {
         }
         match self.heap.format(v) {
             Some(Format::Float) => Ok(HostValue::Number(self.heap.float(v).expect("a float"))),
+            Some(Format::Bytes) => Ok(HostValue::Bytes(
+                self.heap.bytes(v).expect("bytes").to_vec(),
+            )),
             Some(Format::String) => {
                 match core::str::from_utf8(self.heap.bytes(v).expect("bytes")) {
                     Ok(s) => Ok(HostValue::String(String::from(s))),
@@ -6537,7 +6545,7 @@ impl Vm {
 
     /// A host value as it arrives in Newspeak, allocated in `space`: `null`
     /// as nil, `undefined` and host objects as Aliens, integral numbers
-    /// within 2^53 as Integers.
+    /// within 2^53 as Integers, bytes as a new ByteArray.
     fn marshal_in(&mut self, v: HostValue, space: Space) -> Value {
         let alien = |vm: &mut Vm, r: u32| {
             let class = vm.roles.get(Role::AlienClass);
@@ -6585,6 +6593,10 @@ impl Vm {
                 alien(self, r)
             }
             HostValue::Expat(r) => alien(self, r),
+            HostValue::Bytes(b) => {
+                let class = self.roles.get(Role::ByteArrayClass);
+                self.heap.allocate(class, space, Body::Bytes(b))
+            }
         }
     }
 

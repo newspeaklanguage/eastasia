@@ -749,6 +749,27 @@ impl ObjcHost {
                 let class = self.object_of(args.first())?;
                 Ok(HostValue::Bool(self.is_kind_of(o, class)))
             }
+            HostOp::Bytes => {
+                // SAFETY: a NUL-terminated name.
+                let data = unsafe { objc_getClass(c"NSData".as_ptr()) };
+                if !self.is_kind_of(o, data) {
+                    return raised(format!("{} holds no bytes", class_name(o)));
+                }
+                // SAFETY: `bytes` and `length` of an NSData, whose bytes
+                // are copied before anything else runs.
+                let bytes = unsafe {
+                    let bytes: unsafe extern "C" fn(Id, Sel) -> *const u8 = msg_send();
+                    let length: unsafe extern "C" fn(Id, Sel) -> usize = msg_send();
+                    let n = length(o, sel_registerName(c"length".as_ptr()));
+                    let p = bytes(o, sel_registerName(c"bytes".as_ptr()));
+                    if n == 0 || p.is_null() {
+                        Vec::new()
+                    } else {
+                        core::slice::from_raw_parts(p, n).to_vec()
+                    }
+                };
+                Ok(HostValue::Bytes(bytes))
+            }
             HostOp::Delete | HostOp::Apply => raised(format!(
                 "{op:?} is not defined on Objective-C objects ({})",
                 class_name(o)
@@ -1067,8 +1088,37 @@ impl ObjcHost {
                 "description" => Ok(HostValue::String(format!(
                     "a pointer to {pointee} at {address:#x}"
                 ))),
+                // Bytes in bulk, whatever the pointee: the offset and the
+                // count are in bytes.
+                "bytesFrom:count:" => {
+                    let at = byte_address(address, args.get(1))?;
+                    let Ok(count) = usize::try_from(index(args.get(2))?) else {
+                        return raised("a count cannot be negative");
+                    };
+                    if count == 0 {
+                        return Ok(HostValue::Bytes(Vec::new()));
+                    }
+                    // SAFETY: the program vouches that `count` bytes can be
+                    // read there; as in C, nothing checks it.
+                    Ok(HostValue::Bytes(unsafe {
+                        core::slice::from_raw_parts(at, count).to_vec()
+                    }))
+                }
+                "putBytes:at:" => {
+                    let Some(HostValue::Bytes(bytes)) = args.get(1) else {
+                        return raised("putBytes:at: needs a ByteArray");
+                    };
+                    let at = byte_address(address, args.get(2))?;
+                    // SAFETY: the program vouches that the bytes fit there;
+                    // the copy the host was given overlaps nothing.
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len()) };
+                    Ok(HostValue::Null)
+                }
                 other => raised(format!("a pointer does not understand {other}")),
             },
+            HostOp::Bytes => {
+                raised("a pointer does not know how many bytes it reaches; send bytesFrom:count:")
+            }
             HostOp::Has | HostOp::InstanceOf => Ok(HostValue::Bool(false)),
             HostOp::Delete | HostOp::Apply | HostOp::New => {
                 raised(format!("{op:?} is not defined on a pointer"))
@@ -1170,7 +1220,7 @@ impl ObjcHost {
                 "description" => Ok(HostValue::String(unsafe { self.describe(&t, base) })),
                 other => raised(format!("a structure does not understand {other}")),
             },
-            HostOp::Delete | HostOp::Apply | HostOp::New => {
+            HostOp::Delete | HostOp::Apply | HostOp::New | HostOp::Bytes => {
                 raised(format!("{op:?} is not defined on a structure"))
             }
         }
@@ -1349,6 +1399,25 @@ impl ObjcHost {
         unsafe {
             let f: unsafe extern "C" fn(Id, Sel, Id) -> bool = msg_send();
             f(o, sel_registerName(c"isKindOfClass:".as_ptr()), class)
+        }
+    }
+
+    /// A new NSData with a copy of `bytes`, owned by the caller.
+    fn new_ns_data(&self, bytes: &[u8]) -> Id {
+        // SAFETY: alloc then initWithBytes:length:, which copies.
+        unsafe {
+            let alloc: unsafe extern "C" fn(Id, Sel) -> Id = msg_send();
+            let init: unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id = msg_send();
+            let a = alloc(
+                objc_getClass(c"NSData".as_ptr()),
+                sel_registerName(c"alloc".as_ptr()),
+            );
+            init(
+                a,
+                sel_registerName(c"initWithBytes:length:".as_ptr()),
+                bytes.as_ptr(),
+                bytes.len(),
+            )
         }
     }
 
@@ -1847,6 +1916,12 @@ impl ObjcHost {
                         },
                         HostValue::String(s) if *t == Type::Object => {
                             let o = self.new_ns_string(s);
+                            keep.objects.push(o);
+                            o
+                        }
+                        // A ByteArray, as a new NSData with a copy of it.
+                        HostValue::Bytes(b) if *t == Type::Object => {
+                            let o = self.new_ns_data(b);
                             keep.objects.push(o);
                             o
                         }
@@ -2723,6 +2798,14 @@ fn key(args: &[HostValue], i: usize) -> Result<String, HostError> {
     }
 }
 
+/// The address `offset` bytes from `address`; a null pointer is refused.
+fn byte_address(address: usize, offset: Option<&HostValue>) -> Result<*mut u8, HostError> {
+    if address == 0 {
+        return raised("a null pointer reaches no bytes");
+    }
+    Ok((address as isize).wrapping_add(index(offset)? as isize) as *mut u8)
+}
+
 /// An index or count: an integer, or a String of digits.
 fn index(v: Option<&HostValue>) -> Result<i64, HostError> {
     match v {
@@ -3271,6 +3354,53 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(h.operation(HostOp::Get, bytes, &[n(8.0)]), Ok(n(249.0)));
+        // Bytes in bulk: into memory, out of it, and through an NSData.
+        let sent = vec![0u8, 255, 7, 0, 42];
+        assert_eq!(
+            h.operation(
+                HostOp::Call,
+                bytes,
+                &[s("putBytes:at:"), HostValue::Bytes(sent.clone()), n(3.0)],
+            ),
+            Ok(HostValue::Null)
+        );
+        assert_eq!(h.operation(HostOp::Get, bytes, &[n(4.0)]), Ok(n(255.0)));
+        assert_eq!(
+            h.operation(
+                HostOp::Call,
+                bytes,
+                &[s("bytesFrom:count:"), n(3.0), n(5.0)]
+            ),
+            Ok(HostValue::Bytes(sent.clone()))
+        );
+        assert_eq!(
+            h.operation(
+                HostOp::Call,
+                bytes,
+                &[s("bytesFrom:count:"), n(0.0), n(0.0)]
+            ),
+            Ok(HostValue::Bytes(vec![]))
+        );
+        assert!(
+            h.operation(HostOp::Call, bytes, &[s("putBytes:at:"), s("x"), n(0.0)])
+                .is_err()
+        );
+        assert!(h.operation(HostOp::Bytes, bytes, &[]).is_err());
+        let data_class = class(&mut h, "NSData");
+        let data = reference(
+            h.operation(
+                HostOp::Call,
+                data_class,
+                &[s("dataWithData:"), HostValue::Bytes(sent.clone())],
+            )
+            .unwrap(),
+        );
+        assert_eq!(h.operation(HostOp::Get, data, &[s("length")]), Ok(n(5.0)));
+        assert_eq!(
+            h.operation(HostOp::Bytes, data, &[]),
+            Ok(HostValue::Bytes(sent))
+        );
+        assert!(h.operation(HostOp::Bytes, data_class, &[]).is_err());
         // An out parameter.
         let error = reference(
             h.operation(
