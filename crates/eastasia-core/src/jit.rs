@@ -5536,7 +5536,7 @@ mod tests {
         LEFT.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
         let status = (c.entry)(&mut regs, 0);
         let left = LEFT.load(core::sync::atomic::Ordering::Relaxed);
-        let top = regs.frame as usize - frames.as_ptr() as usize;
+        let top = (regs.frame as usize).wrapping_sub(frames.as_ptr() as usize);
         Some((status, stack, frames, serial, top, left))
     }
 
