@@ -3804,7 +3804,7 @@ impl Vm {
     /// that at site `id` a send of `n` arguments to a receiver of
     /// `lineage` ran `target`, if that is something the code does in line.
     fn jit_note_mega(&mut self, id: u32, ordinary: bool, n: usize, lineage: u32, target: &Target) {
-        use crate::jit::{MEGA_CALL, MEGA_GET, MEGA_OUT, MEGA_SET};
+        use crate::jit::{MEGA_CALL, MEGA_GET, MEGA_ITSELF, MEGA_OUT, MEGA_SET};
         let known = |l: u32| l != 0 && l <= crate::object::raw::MAX_ID;
         let (here, path) = match target.receiver {
             TargetReceiver::Present => (ordinary, 0),
@@ -3821,6 +3821,7 @@ impl Vm {
         let (kind, a) = match (target.header.kind, n, target.slot) {
             (MethodKind::Getter, 0, Some(slot)) => (MEGA_GET, slot as u64),
             (MethodKind::Setter, 1, Some(slot)) => (MEGA_SET, slot as u64),
+            (MethodKind::ReturnSelf, _, _) => (MEGA_ITSELF, 0),
             (MethodKind::Ordinary, _, _) => {
                 let Some(code) = self.heap.method(target.method).map(|m| m.code_index()) else {
                     return;

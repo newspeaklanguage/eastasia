@@ -141,8 +141,8 @@ pub struct Regs {
 pub struct Mega {
     /// The site's number, shifted left 32, and the lineage; 0 for none.
     pub key: u64,
-    /// What the send does: [`MEGA_CALL`], [`MEGA_GET`] or [`MEGA_SET`];
-    /// above its low byte, the method's locals.
+    /// What the send does: [`MEGA_CALL`], [`MEGA_GET`], [`MEGA_SET`] or
+    /// [`MEGA_ITSELF`]; above its low byte, the method's locals.
     pub kind: u64,
     /// The index of the method's code, or the accessor's slot.
     pub a: u64,
@@ -170,6 +170,8 @@ pub const MEGA_CALL: u64 = 1;
 pub const MEGA_GET: u64 = 2;
 /// A setter.
 pub const MEGA_SET: u64 = 3;
+/// A method that answers its receiver.
+pub const MEGA_ITSELF: u64 = 4;
 /// See [`Mega::path`].
 pub const MEGA_OUT: u64 = 1 << 63;
 
@@ -3289,6 +3291,20 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.b.seal_block(on);
             (self.b.use_var(object), self.b.use_var(first))
         };
+        // A method that answers its receiver, whatever the arguments.
+        {
+            let is = self
+                .b
+                .ins()
+                .icmp_imm_u(IntCC::Equal, kind, MEGA_ITSELF as i64);
+            let (hit, miss) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(is, hit, &[], miss, &[]);
+            self.b.switch_to_block(hit);
+            self.b.seal_block(hit);
+            self.answer(key)?;
+            self.b.switch_to_block(miss);
+            self.b.seal_block(miss);
+        }
         // An accessor, if the send has an accessor's arguments.
         if n <= 1 {
             let (accessor, setter) = if n == 0 {
