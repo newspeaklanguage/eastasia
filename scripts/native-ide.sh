@@ -77,7 +77,7 @@ run_app() { # seconds, then eastasia's arguments after --app base.eus: run the I
   [ -z "$over" ] && return 0
   echo "FAILED: eastasia passed ${MAX_MB:-4096} MB after ${over}s, and was killed"; exit 1
 }
-probe() { # app, image, label: package a NativeHost probe as scene.sh packages its probes, run it on Eastasia
+probe() { # app, image, label, and a module more the app takes after NativeHost (if any): package a NativeHost probe as scene.sh packages its probes, run it on Eastasia
   PACKAGER=$EASTASIA/target/ffi/EurasiaPackager.vfuel
   [ -f "$PACKAGER" ] || { echo "no $PACKAGER: run scripts/scene.sh once first"; exit 1; }
   P=$PRIMORDIALSOUP/newspeak
@@ -86,16 +86,16 @@ probe() { # app, image, label: package a NativeHost probe as scene.sh packages i
   (cd "$EURASIA" && "$PRIMORDIALSOUP/out/ReleaseX64/primordialsoup" "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" \
     kernel/natives.tsv "$NEWSPEAK/$1" "$P/Kernel.ns" "$P/platform/PrimordialSoup/Collections.ns" \
     "$NEWSPEAK/platform/Eurasia/Actors.ns" "$NEWSPEAK/platform/Eurasia/Runtime.ns" "$NEWSPEAK/platform/Eurasia/NativeHost.ns" \
-    "$OUT/$2-genesis.eus" > "$OUT/$2-package.log")
+    ${4:+"$NEWSPEAK/$4"} "$OUT/$2-genesis.eus" > "$OUT/$2-package.log")
   (cd "$OUT" && "$EURASIA/target/release/eurasia" "$2-genesis.eus" "$2.eus")
   "$EASTASIA/target/release/eastasia" "$OUT/$2.eus" > "$OUT/$2.txt" 2>&1 || true
   grep -E "^(ok|FAILED)" "$OUT/$2.txt"
   [ "$(tail -1 "$OUT/$2.txt")" = done ] && { echo "ok: N3, $3"; exit 0; }
   echo "FAILED: $3"; grep -v "^ok" "$OUT/$2.txt" | head -12; exit 1
 }
-# N3: NativeHost's secrets (Keychain) and settings; its drafts repository (real git).
+# N3: NativeHost's secrets (Keychain) and settings; the IDE's drafts repository (Drafts over its git service: real git).
 [ "${1:-run}" = secrets ] && probe EastasiaKeychainProbeApp.ns keychain "secrets in the Keychain, settings in the image"
-[ "${1:-run}" = drafts ] && probe EastasiaDraftsProbeApp.ns drafts "the drafts repository in real git"
+[ "${1:-run}" = drafts ] && probe EastasiaDraftsProbeApp.ns drafts "the drafts repository (Drafts) in real git" Drafts.ns
 # A handler of last resort that fails is not re-entered (Actors MessageLoop unhandledException:from:; 2026-12-04).
 [ "${1:-run}" = lastresort ] && probe EastasiaFailingHandlerProbeApp.ns lastresort "a failing handler of last resort is entered once"
 if [ "${SKIP_VMS:-0}" = 1 ]; then
