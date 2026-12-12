@@ -16,21 +16,13 @@ cd "$(dirname "$0")/.."
 EASTASIA=$(pwd)
 EURASIA=${EURASIA:-$EASTASIA/../eurasia-contract}
 NEWSPEAK=${NEWSPEAK:-$EASTASIA/../newspeak}
-PRIMORDIALSOUP=${PRIMORDIALSOUP:-$EASTASIA/../primordialsoup}
-PSOUP_BIN=$PRIMORDIALSOUP/out/ReleaseX64/primordialsoup
-P=$PRIMORDIALSOUP/newspeak
+P=$NEWSPEAK # the library sources, formerly primordialsoup/newspeak
+PACKAGER=${PACKAGER:-$EASTASIA/../eurasia/scripts/packager.sh} # Eurasia's packager, on Eurasia (its stage 0); the contract tree has none
 OUT=$EASTASIA/target/reclassify
 mkdir -p "$OUT"
-(cd "$PRIMORDIALSOUP" && "$PSOUP_BIN" ./out/snapshots/WebCompiler.vfuel \
-  ./newspeak/*.ns \
-  ./newspeak/platform/PrimordialSoup/*.ns \
-  "$NEWSPEAK/Newspeak2V5BytecodeCompilation.ns" \
-  "$NEWSPEAK/EurasiaPackager.ns" \
-  PrimordialSoup/RuntimeWithMirrors EurasiaPackager "$OUT/EurasiaPackager.vfuel" > "$OUT/build.log" 2>&1) \
-  || { echo "building the packager failed; see $OUT/build.log"; exit 1; }
 REFLECTIVE="$P/Kernel.ns $P/platform/PrimordialSoup/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns $NEWSPEAK/platform/Eurasia/Mirrors.ns $NEWSPEAK/platform/Eurasia/RuntimeWithMirrors.ns $P/NewspeakASTs.ns $P/NewspeakPredictiveParsing.ns $P/IntermediatesForPrimordialSoup.ns $P/NewspeakCompilation.ns $P/NewspeakBytecodeCompilation.ns $NEWSPEAK/Newspeak2V5BytecodeCompilation.ns $P/MetadataParsing.ns"
 # shellcheck disable=SC2086
-(cd "$EURASIA" && "$PSOUP_BIN" "$OUT/EurasiaPackager.vfuel" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
+(cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
   "$NEWSPEAK/EurasiaReclassifyProbe.ns" $REFLECTIVE "$OUT/genesis.eus" > "$OUT/package.log")
 (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
 cargo build -q --release -p eastasia-native

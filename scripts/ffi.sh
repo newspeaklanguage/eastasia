@@ -21,9 +21,8 @@ cd "$(dirname "$0")/.."
 EASTASIA=$(pwd)
 EURASIA=${EURASIA:-$EASTASIA/../eurasia-contract}
 NEWSPEAK=${NEWSPEAK:-$EASTASIA/../newspeak}
-PRIMORDIALSOUP=${PRIMORDIALSOUP:-$EASTASIA/../primordialsoup}
-PSOUP_BIN=$PRIMORDIALSOUP/out/ReleaseX64/primordialsoup
-P=$PRIMORDIALSOUP/newspeak
+P=$NEWSPEAK # the library sources, formerly primordialsoup/newspeak
+PACKAGER=${PACKAGER:-$EASTASIA/../eurasia/scripts/packager.sh} # Eurasia's packager, on Eurasia (its stage 0); the contract tree has none
 OUT=$EASTASIA/target/ffi
 mkdir -p "$OUT"
 # Runs a command, killed after $1 seconds: an application that hangs (a
@@ -39,18 +38,10 @@ within() {
   return "$status"
 }
 
-echo "== building EurasiaPackager.vfuel"
-(cd "$PRIMORDIALSOUP" && "$PSOUP_BIN" ./out/snapshots/WebCompiler.vfuel \
-  ./newspeak/*.ns \
-  ./newspeak/platform/PrimordialSoup/*.ns \
-  "$NEWSPEAK/Newspeak2V5BytecodeCompilation.ns" \
-  "$NEWSPEAK/EurasiaPackager.ns" \
-  PrimordialSoup/RuntimeWithMirrors EurasiaPackager "$OUT/EurasiaPackager.vfuel" > "$OUT/build.log" 2>&1) \
-  || { echo "building the packager failed; see $OUT/build.log"; exit 1; }
 echo "== packaging and genesis"
 MODULES="$P/Kernel.ns $P/platform/PrimordialSoup/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns"
 # shellcheck disable=SC2086
-(cd "$EURASIA" && "$PSOUP_BIN" "$OUT/EurasiaPackager.vfuel" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
+(cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
   "$NEWSPEAK/EastasiaObjectiveCProbeApp.ns" $MODULES "$OUT/genesis.eus" > "$OUT/package.log")
 (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
 cargo build -q --release -p eastasia-native
@@ -75,7 +66,7 @@ grep -q 'matched the log' "$OUT/replay-eurasia.txt"
 grep -c '^ok: ' "$OUT/replay-eurasia.txt" | grep -qx "$(grep -c '^ok: ' "$OUT/interpreted.txt")" \
   || { echo "Eurasia's replay printed different results"; exit 1; }
 echo "== a window: a view defined in Newspeak, as an application (step 3)"
-(cd "$EURASIA" && "$PSOUP_BIN" "$OUT/EurasiaPackager.vfuel" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
+(cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
   "$NEWSPEAK/EastasiaWindowProbeApp.ns" $MODULES "$OUT/window-genesis.eus" > "$OUT/window-package.log")
 (cd "$OUT" && "$EU" window-genesis.eus window-base.eus)
 EASTASIA_JIT=0 within 60 "$EA" --app "$OUT/window-base.eus" > "$OUT/window.txt" 2>&1 || true
@@ -92,7 +83,7 @@ for f in window-replay-eastasia window-replay-eurasia; do
   grep '^ok: \|^FAILED: \|^done' "$OUT/$f.txt" | cmp -s - "$OUT/window-recorded.txt" || { echo "$f printed differently"; exit 1; }
 done
 echo "== the live host's lifecycle: the host's menu, and command-Q (section 11.3)"
-(cd "$EURASIA" && "$PSOUP_BIN" "$OUT/EurasiaPackager.vfuel" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
+(cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
   "$NEWSPEAK/EastasiaQuitProbeApp.ns" $MODULES "$OUT/quit-genesis.eus" > "$OUT/quit-package.log")
 (cd "$OUT" && "$EU" quit-genesis.eus quit-base.eus)
 status=0
@@ -107,7 +98,7 @@ EASTASIA_JIT=0 within 30 "$EA" --record "$OUT/quit.eurl" --app "$OUT/quit-base.e
 "$EA" --replay "$OUT/quit.eurl" > "$OUT/quit-replay-eastasia.txt" 2>&1 || { cat "$OUT/quit-replay-eastasia.txt"; echo "Eastasia's replay of the quit diverged"; exit 1; }
 "$EU" --replay "$OUT/quit.eurl" > "$OUT/quit-replay-eurasia.txt" 2>&1 || { cat "$OUT/quit-replay-eurasia.txt"; echo "Eurasia's replay of the quit diverged"; exit 1; }
 echo "== the live host's save and restore (section 11.4)"
-(cd "$EURASIA" && "$PSOUP_BIN" "$OUT/EurasiaPackager.vfuel" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
+(cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
   "$NEWSPEAK/EastasiaRestoreProbeApp.ns" $MODULES "$OUT/restore-genesis.eus" > "$OUT/restore-package.log")
 (cd "$OUT" && "$EU" restore-genesis.eus restore-base.eus)
 rm -f "$OUT/restore-probe.eus"
@@ -118,7 +109,7 @@ cat "$OUT/restore-saved.txt"
 cat "$OUT/restore-restored.txt"
 tail -1 "$OUT/restore-restored.txt" | grep -qx done || { echo "the saved application did not come back"; exit 1; }
 echo "== the JavaScript side: Eurasia's web host under Node"
-(cd "$EURASIA" && "$PSOUP_BIN" "$OUT/EurasiaPackager.vfuel" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
+(cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
   "$NEWSPEAK/EurasiaJavaScriptAlienProbeApp.ns" $MODULES "$OUT/js-genesis.eus" > "$OUT/js-package.log")
 (cd "$OUT" && "$EU" js-genesis.eus js-base.eus)
 (cd "$EURASIA" && cargo build -q --release -p eurasia-web --target wasm32-unknown-unknown)

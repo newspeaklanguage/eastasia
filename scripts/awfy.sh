@@ -12,28 +12,19 @@ cd "$(dirname "$0")/.."
 EASTASIA=$(pwd)
 EURASIA=${EURASIA:-$EASTASIA/../eurasia-contract}
 NEWSPEAK=${NEWSPEAK:-$EASTASIA/../newspeak}
-PRIMORDIALSOUP=${PRIMORDIALSOUP:-$EASTASIA/../primordialsoup}
-PSOUP_BIN=$PRIMORDIALSOUP/out/ReleaseX64/primordialsoup
-P=$PRIMORDIALSOUP/newspeak
+P=$NEWSPEAK # the library sources, formerly primordialsoup/newspeak
+PACKAGER=${PACKAGER:-$EASTASIA/../eurasia/scripts/packager.sh} # Eurasia's packager, on Eurasia (its stage 0); the contract tree has none
 B=$NEWSPEAK/benchmarks/are-we-fast-yet
 OUT=$EASTASIA/target/awfy
 mkdir -p "$OUT"
 
-echo "== building EurasiaPackager.vfuel"
-(cd "$PRIMORDIALSOUP" && "$PSOUP_BIN" ./out/snapshots/WebCompiler.vfuel \
-  ./newspeak/*.ns \
-  ./newspeak/platform/PrimordialSoup/*.ns \
-  "$NEWSPEAK/Newspeak2V5BytecodeCompilation.ns" \
-  "$NEWSPEAK/EurasiaPackager.ns" \
-  PrimordialSoup/RuntimeWithMirrors EurasiaPackager "$OUT/EurasiaPackager.vfuel" > "$OUT/build.log" 2>&1) \
-  || { echo "building the packager failed; see $OUT/build.log"; exit 1; }
 echo "== packaging and genesis"
 MODULES="$P/Kernel.ns $P/platform/PrimordialSoup/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns $B/Som.ns"
 for b in Bounce CD DeltaBlue DeltaBlueTon80 Havlak Json List Mandelbrot NBody Permute Queens Richards RichardsTon80 Sieve Storage Towers; do
   MODULES="$MODULES $B/$b.ns"
 done
 # shellcheck disable=SC2086
-(cd "$EURASIA" && "$PSOUP_BIN" "$OUT/EurasiaPackager.vfuel" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
+(cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
   "$NEWSPEAK/EurasiaAreWeFastYetApp.ns" $MODULES "$OUT/genesis.eus" > "$OUT/package.log")
 (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
 cargo build -q --release -p eastasia-native

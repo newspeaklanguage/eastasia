@@ -20,18 +20,16 @@
 # EastasiaHopscotchScrollWindowProbeApp, EastasiaHopscotchShellWindowProbeApp,
 # EastasiaHopscotchTilingWindowProbeApp, EastasiaHopscotchTextWindowProbeApp,
 # EastasiaTodoMVCWindowProbeApp, which leaves target/scene/todomvc.png).
-# scripts/todomvc.sh runs TodoMVC natively, to use by hand. Builds the packager as
-# scripts/ffi.sh does, if it is not built.
+# scripts/todomvc.sh runs TodoMVC natively, to use by hand. Packages with
+# Eurasia's packager (eurasia/scripts/packager.sh), as scripts/ffi.sh does.
 set -eu
 cd "$(dirname "$0")/.."
 EASTASIA=$(pwd)
 EURASIA=$(cd "${EURASIA:-$EASTASIA/../eurasia-contract}" && pwd)
 NEWSPEAK=$(cd "${NEWSPEAK:-$EASTASIA/../newspeak}" && pwd)
-PRIMORDIALSOUP=$(cd "${PRIMORDIALSOUP:-$EASTASIA/../primordialsoup}" && pwd)
-PSOUP_BIN=$PRIMORDIALSOUP/out/ReleaseX64/primordialsoup
-P=$PRIMORDIALSOUP/newspeak
+P=$NEWSPEAK # the library sources, formerly primordialsoup/newspeak
 OUT=$EASTASIA/target/scene
-PACKAGER=$EASTASIA/target/ffi/EurasiaPackager.vfuel
+PACKAGER=${PACKAGER:-$EASTASIA/../eurasia/scripts/packager.sh} # Eurasia's packager, on Eurasia (its stage 0); the contract tree has none
 mkdir -p "$OUT" "$EASTASIA/target/ffi"
 within() {
   seconds=$1; shift
@@ -42,13 +40,6 @@ within() {
   wait "$watchdog" 2>/dev/null || true
   return "$status"
 }
-if [ ! -f "$PACKAGER" ] || [ "$NEWSPEAK/EurasiaPackager.ns" -nt "$PACKAGER" ]; then
-  echo "== building EurasiaPackager.vfuel"
-  (cd "$PRIMORDIALSOUP" && "$PSOUP_BIN" ./out/snapshots/WebCompiler.vfuel \
-    ./newspeak/*.ns ./newspeak/platform/PrimordialSoup/*.ns \
-    "$NEWSPEAK/Newspeak2V5BytecodeCompilation.ns" "$NEWSPEAK/EurasiaPackager.ns" \
-    PrimordialSoup/RuntimeWithMirrors EurasiaPackager "$PACKAGER" > "$OUT/build.log" 2>&1)
-fi
 MODULES="$P/Kernel.ns $P/platform/PrimordialSoup/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns"
 (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
 cargo build -q --release -p eastasia-native
@@ -57,7 +48,7 @@ EA=$EASTASIA/target/release/eastasia
 package() { # app, image, further modules...
   app=$1; image=$2; shift 2
   # shellcheck disable=SC2086
-  (cd "$EURASIA" && "$PSOUP_BIN" "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
+  (cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
     "$NEWSPEAK/$app" $MODULES "$@" "$OUT/$image-genesis.eus" > "$OUT/$image-package.log")
   (cd "$OUT" && "$EU" "$image-genesis.eus" "$image.eus")
 }

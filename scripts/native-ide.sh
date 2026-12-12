@@ -45,7 +45,7 @@ cd "$(dirname "$0")/.."
 EASTASIA=$(pwd)
 EURASIA=$(cd "${EURASIA:-$EASTASIA/../eurasia}" && pwd)
 NEWSPEAK=$(cd "${NEWSPEAK:-$EASTASIA/../newspeak}" && pwd)
-PRIMORDIALSOUP=$(cd "${PRIMORDIALSOUP:-$EASTASIA/../primordialsoup}" && pwd)
+PRIMORDIALSOUP=${PRIMORDIALSOUP:-$EASTASIA/../primordialsoup} # only named to the build tool, which no longer reads it
 # Where the IDE finds its images (HopscotchForScenes imageDirectories): the newspeak checkout holds their files.
 export NEWSPEAK_IMAGES="${NEWSPEAK_IMAGES:-$NEWSPEAK}"
 # Where documents not yet loaded are read from (NativeHost FolderFetcher), with no network natively: web/docs beside the checkout.
@@ -78,12 +78,11 @@ run_app() { # seconds, then eastasia's arguments after --app base.eus: run the I
   echo "FAILED: eastasia passed ${MAX_MB:-4096} MB after ${over}s, and was killed"; exit 1
 }
 probe() { # app, image, label, and a module more the app takes after NativeHost (if any): package a NativeHost probe as scene.sh packages its probes, run it on Eastasia
-  PACKAGER=$EASTASIA/target/ffi/EurasiaPackager.vfuel
-  [ -f "$PACKAGER" ] || { echo "no $PACKAGER: run scripts/scene.sh once first"; exit 1; }
-  P=$PRIMORDIALSOUP/newspeak
+  PACKAGER=${PACKAGER:-$EASTASIA/../eurasia/scripts/packager.sh}
+  P=$NEWSPEAK
   (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
   cargo build -q --release -p eastasia-native
-  (cd "$EURASIA" && "$PRIMORDIALSOUP/out/ReleaseX64/primordialsoup" "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" \
+  (cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" \
     kernel/natives.tsv "$NEWSPEAK/$1" "$P/Kernel.ns" "$P/platform/PrimordialSoup/Collections.ns" \
     "$NEWSPEAK/platform/Eurasia/Actors.ns" "$NEWSPEAK/platform/Eurasia/Runtime.ns" "$NEWSPEAK/platform/Eurasia/NativeHost.ns" \
     ${4:+"$NEWSPEAK/$4"} "$OUT/$2-genesis.eus" > "$OUT/$2-package.log")
