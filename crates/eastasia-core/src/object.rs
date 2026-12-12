@@ -657,6 +657,11 @@ pub(crate) mod raw {
                 *self.0.add(H_MARKED) = 0;
             }
         }
+        /// The mark bit's value that means marked here.
+        pub(crate) fn black(self) -> u64 {
+            // SAFETY: inside the chunk header.
+            unsafe { *self.0.add(H_BLACK) }
+        }
         /// The words of the objects marked here.
         pub(crate) fn marked_words(self) -> usize {
             // SAFETY: inside the chunk header.
@@ -1128,11 +1133,26 @@ impl Chunks {
             // The word below which nothing moves: up to the first object
             // that is dead or has a dead one somewhere before it.
             let mut fixed = None;
+            // The dead objects since the last live one: where they start,
+            // how many they are and their words. They become one piece of
+            // filler, which the walks to come pass in a step.
+            let mut run = (0, 0, 0);
+            let white = meta.black() ^ raw::MARK_BIT;
             chunk.each(|o| {
                 if raw::code(o) == Code::Filler || !raw::is_marked(o) {
                     fixed.get_or_insert(at_of(o));
+                    if run.1 == 0 {
+                        run.0 = o;
+                    }
+                    run.1 += 1;
+                    run.2 += raw::words(o);
                     return;
                 }
+                if run.1 > 1 {
+                    raw::init(run.0, Code::Filler, 0, run.2 - HEADER, white);
+                }
+                run.1 = 0;
+                run.2 = 0;
                 let n = raw::words(o);
                 if to + n > raw::CHUNK_WORDS {
                     d += 1;
@@ -1151,6 +1171,9 @@ impl Chunks {
                 to += n;
                 live += n;
             });
+            if run.1 > 1 {
+                raw::init(run.0, Code::Filler, 0, run.2 - HEADER, white);
+            }
             let fixed = fixed.unwrap_or(chunk.used);
             meta.set_destination(fixed, dest0, split, dest1);
             settled &= c >= self.old || fixed == chunk.used;
