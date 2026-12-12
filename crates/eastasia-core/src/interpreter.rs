@@ -141,6 +141,24 @@ extern "C" fn jit_learn(regs: *mut crate::jit::Regs, class: u64) -> u64 {
     0
 }
 
+/// [`crate::jit::MakeFloat`].
+extern "C" fn jit_make_float(regs: *mut crate::jit::Regs, bits: u64) -> u64 {
+    // SAFETY: as in `jit_step`.
+    let vm = unsafe { &mut *(*regs).vm.cast::<Vm>() };
+    vm.jit_make_float(bits)
+}
+
+/// What compiled code calls when an arithmetic send it compiled for
+/// Floats alone (its feedback had nothing else) meets two SmallIntegers:
+/// `(regs, the code's index)`. The code is discarded, and compiled again
+/// without that guess.
+extern "C" fn jit_not_float(regs: *mut crate::jit::Regs, index: u64) -> u64 {
+    // SAFETY: as in `jit_step`.
+    let vm = unsafe { &mut *(*regs).vm.cast::<Vm>() };
+    vm.jit_not_float(index as usize);
+    0
+}
+
 /// [`crate::jit::Invoke`].
 extern "C" fn jit_invoke(
     regs: *mut crate::jit::Regs,
@@ -868,6 +886,7 @@ impl Vm {
                 megas: core::ptr::null(),
                 string_header: 0,
                 float_header: 0,
+                elided: 0,
             }),
             jit_host: None,
             jit_stop: None,
@@ -1226,7 +1245,8 @@ impl Vm {
         let ms = |ns: u64| ns as f64 / 1e6;
         alloc::format!(
             "{} minor collections in {:.1} ms, {} objects promoted; {} full collections, \
-             {:.1} ms marking and {:.1} ms compacting; {} objects, {:.1} MB held, {:.1} MB in use",
+             {:.1} ms marking and {:.1} ms compacting; {} objects, {:.1} MB held, {:.1} MB in use; \
+             {} allocations counted",
             t.minor.0,
             ms(t.minor.1),
             t.promoted,
@@ -1236,6 +1256,7 @@ impl Vm {
             self.heap.len(),
             held as f64 * 8.0 / 1e6,
             used as f64 * 8.0 / 1e6,
+            self.heap.allocation_counter(),
         )
     }
 
@@ -2300,6 +2321,7 @@ impl Vm {
             (entry.jit, entry.pending) = (0, 0);
             (entry.stale, entry.misses, entry.recompiles) = (false, 0, 0);
             (entry.traps, entry.flat, entry.retries) = (0, false, 0);
+            entry.plain = false;
         }
     }
 
@@ -2651,6 +2673,9 @@ impl Vm {
                     let action = match (case.header.kind, args, small) {
                         (MethodKind::Getter, 0, false) => case.slot.map(Action::Get),
                         (MethodKind::Setter, 1, false) => case.slot.map(Action::Set),
+                        (MethodKind::ReturnSelf, _, false) if case.lineage == float_lineage => {
+                            Some(Action::FloatItself)
+                        }
                         (MethodKind::ReturnSelf, _, _) => Some(Action::Itself),
                         (MethodKind::Ordinary, _, _) => self.heap.method(case.method).map(|m| {
                             let code = m.code_index() as usize;
@@ -2743,6 +2768,7 @@ impl Vm {
                                 Action::Get(_)
                                     | Action::Set(_)
                                     | Action::Itself
+                                    | Action::FloatItself
                                     | Action::Call { .. }
                             )
                     });
@@ -2873,6 +2899,9 @@ impl Vm {
             resume: jit_resume,
             invoke: jit_invoke,
             learn: jit_learn,
+            make_float: jit_make_float,
+            not_float: jit_not_float,
+            speculate: !self.heap.codes[index].plain,
             epoch: self.jit_epoch << 32 | slot as u64,
         };
         deps.sort_unstable();
@@ -2980,7 +3009,61 @@ impl Vm {
         r.alloc = at as *mut u64;
         r.alloc_limit = end as *mut u64;
         r.allowance = allowance;
+        r.elided = 0;
         self.jit_window = Some((space, allowance));
+    }
+
+    /// See [`jit_not_float`]. The code running goes on as it is: it is
+    /// unmapped only when no frame can be in it.
+    fn jit_not_float(&mut self, index: usize) {
+        let Some(e) = self.heap.codes.get_mut(index) else {
+            return;
+        };
+        if e.plain {
+            return;
+        }
+        e.plain = true;
+        if e.jit > 0 {
+            let slot = e.jit as usize - 1;
+            (e.jit, e.pending) = (0, 0);
+            (e.stale, e.misses, e.recompiles) = (false, 0, 0);
+            if let Some(about) = self.jit_about.get_mut(slot) {
+                about.2 = false;
+            }
+            self.jit_targets[index] = crate::jit::Target::NONE;
+            self.jit_changes += 1;
+        }
+    }
+
+    /// [`crate::jit::MakeFloat`]: the Float of the number whose bits are
+    /// `bits`, a NaN made canonical. Its allocation is not counted
+    /// (compiled code counted it when it computed the number), and
+    /// nothing is collected or moved.
+    fn jit_make_float(&mut self, bits: u64) -> u64 {
+        let open = self.jit_window.is_some();
+        self.jit_take_window();
+        let f = f64::from_bits(bits);
+        let f = if f.is_nan() { f64::NAN } else { f };
+        let class = self.roles.get(Role::FloatClass);
+        let v = self.heap.allocate_uncounted(
+            class,
+            Space::Actor(self.current as u32),
+            crate::object::Body::Float(f),
+        );
+        if open {
+            let space = Space::Actor(self.current as u32);
+            let (at, end) = self.heap.nursery_window(space);
+            let allowance = self
+                .safepoint_at
+                .saturating_sub(self.heap.allocation_counter().saturating_add(1));
+            let r = &mut *self.jit_regs;
+            r.alloc = at as *mut u64;
+            r.alloc_limit = end as *mut u64;
+            r.allowance = allowance;
+            r.elided = 0;
+            self.jit_window = Some((space, allowance));
+        }
+        v.to_bits()
     }
 
     /// Takes over the objects compiled code allocated by itself since
@@ -2988,11 +3071,18 @@ impl Vm {
     fn jit_take_window(&mut self) {
         if let Some((space, allowance)) = self.jit_window.take() {
             let r = &mut *self.jit_regs;
-            let objects = allowance - r.allowance;
+            // Compiled code counts some allocations late (those of Floats
+            // it keeps as numbers): never past what the clock allowed.
+            assert!(
+                !self.heap.verifying || r.allowance <= allowance,
+                "compiled code allocated past a safepoint"
+            );
+            let counted = allowance - r.allowance;
+            let objects = (counted as i64 - r.elided) as usize;
             self.heap
-                .nursery_take(space, r.alloc as usize, objects as usize);
-            (r.alloc, r.alloc_limit, r.allowance) =
-                (core::ptr::null_mut(), core::ptr::null_mut(), 0);
+                .nursery_take(space, r.alloc as usize, counted as usize, objects);
+            (r.alloc, r.alloc_limit, r.allowance, r.elided) =
+                (core::ptr::null_mut(), core::ptr::null_mut(), 0, 0);
         }
     }
 

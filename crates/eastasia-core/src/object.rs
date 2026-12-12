@@ -1306,6 +1306,10 @@ pub(crate) struct CodeEntry {
     /// is so once that has happened too often.
     pub(crate) traps: u32,
     pub(crate) flat: bool,
+    /// Whether an arithmetic send whose feedback has only Floats is
+    /// compiled as for anything all the same: it met two SmallIntegers,
+    /// which leave no feedback.
+    pub(crate) plain: bool,
     /// How often the code has been compiled again because of that.
     pub(crate) retries: u8,
     pub(crate) feedback: Option<alloc::boxed::Box<crate::feedback::Feedback>>,
@@ -1328,6 +1332,7 @@ impl CodeEntry {
             traps: 0,
             retries: 0,
             flat: false,
+            plain: false,
             feedback: None,
             free: false,
         }
@@ -1493,18 +1498,19 @@ impl Heap {
     }
 
     /// Takes over the `objects` young objects that compiled code allocated
-    /// in the room [`Heap::nursery_window`] gave it, up to address `to`:
-    /// each counts as an allocation of the program's.
-    pub(crate) fn nursery_take(&mut self, space: Space, to: usize, objects: usize) {
+    /// in the room [`Heap::nursery_window`] gave it, up to address `to`.
+    /// The program's allocations there were `counted`: the two differ by
+    /// the Floats compiled code kept as numbers.
+    pub(crate) fn nursery_take(&mut self, space: Space, to: usize, counted: usize, objects: usize) {
         if to == 0 {
-            debug_assert!(objects == 0);
+            debug_assert!(objects == 0 && counted == 0);
             return;
         }
         match space {
             Space::Actor(n) => self.actors[n as usize].close(to),
             Space::Program => self.program.close(to),
         }
-        self.next_seq += objects as u64;
+        self.next_seq += counted as u64;
         self.count += objects;
         self.young += objects;
     }
@@ -2158,6 +2164,14 @@ impl Heap {
             _ => 0,
         };
         self.push(hash, class, flags, space, body)
+    }
+
+    /// [`Heap::allocate`], not counted: an object the program's allocation
+    /// was counted for earlier, when compiled code did not make it.
+    pub(crate) fn allocate_uncounted(&mut self, class: Value, space: Space, body: Body) -> Value {
+        let v = self.allocate(class, space, body);
+        self.next_seq -= 1;
+        v
     }
 
     /// What collections cleared since this was last asked: for each
