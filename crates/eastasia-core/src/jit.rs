@@ -132,6 +132,11 @@ pub struct Regs {
     /// The first header word of a fresh Float; 0 while one cannot be
     /// made in line.
     pub float_header: u64,
+    /// How many of the allocations counted in `allowance` made no object
+    /// (a Float kept as a number), less the objects made that were not
+    /// counted (such a Float, made after all): the runtime takes the
+    /// difference when it takes the window.
+    pub elided: i64,
 }
 
 /// What a megamorphic send site ran for receivers of one lineage, in the
@@ -301,6 +306,7 @@ const REGS_CLASSES: i32 = 192;
 const REGS_MEGAS: i32 = 200;
 const REGS_STRING_HEADER: i32 = 208;
 const REGS_FLOAT_HEADER: i32 = 216;
+const REGS_ELIDED: i32 = 224;
 
 /// The longest String, in bytes, that compiled code makes by itself.
 pub const MAX_NEW_BYTES: i64 = 1024;
@@ -389,6 +395,7 @@ const _: () = {
     assert!(offset_of!(Regs, megas) == REGS_MEGAS as usize);
     assert!(offset_of!(Regs, string_header) == REGS_STRING_HEADER as usize);
     assert!(offset_of!(Regs, float_header) == REGS_FLOAT_HEADER as usize);
+    assert!(offset_of!(Regs, elided) == REGS_ELIDED as usize);
     assert!(size_of::<Mega>() == 1 << MEGA_SIZE_SHIFT);
     assert!(offset_of!(Mega, key) == MEGA_KEY as usize);
     assert!(offset_of!(Mega, kind) == MEGA_KIND as usize);
@@ -582,6 +589,12 @@ pub type Resume = extern "C" fn(*mut Regs, u64, u64, u64, u64) -> u64;
 /// and the send then goes to the helper as usual.
 pub type Learn = extern "C" fn(*mut Regs, u64) -> u64;
 
+/// What compiled code calls to make the Float of a number it kept
+/// unboxed, where it cannot make it itself: `(regs, the number's bits)`.
+/// Answers the Float. The allocation was counted when the number was
+/// computed: this one is not counted, and nothing is collected.
+pub type MakeFloat = extern "C" fn(*mut Regs, u64) -> u64;
+
 /// A compiled function: `(regs, entry instruction)`.
 pub type Entry = extern "C" fn(*mut Regs, u64) -> u64;
 
@@ -714,6 +727,8 @@ pub enum Action {
     Set(usize),
     /// A method that answers its receiver.
     Itself,
+    /// [`Action::Itself`], for a Float: the answer is known to be one.
+    FloatItself,
     /// An ordinary method: its frame is pushed and its code called.
     Call {
         /// The index of the method's code.
@@ -1017,6 +1032,15 @@ pub struct Unit<'a> {
     pub invoke: Invoke,
     /// See [`Learn`].
     pub learn: Learn,
+    /// See [`MakeFloat`].
+    pub make_float: MakeFloat,
+    /// What the code calls when an arithmetic send compiled for Floats
+    /// alone meets two SmallIntegers: `(regs, the code's index)`.
+    pub not_float: MakeFloat,
+    /// Whether an arithmetic send whose feedback has only Floats is
+    /// compiled for Floats alone, its answer kept as a number, whatever
+    /// its receiver is known to be.
+    pub speculate: bool,
     /// What the runtime calls this generation of compiled code.
     pub epoch: u64,
     /// The send sites compiled from feedback, by instruction.
@@ -1537,6 +1561,28 @@ struct Emitter<'a, 'u> {
     mains: Vec<ir::Block>,
     /// The graph's nodes generated so far.
     values: Vec<Option<ir::Value>>,
+    /// For each node whose value is a Float kept as a number: the number.
+    raws: Vec<Option<ir::Value>>,
+    /// Likewise for the parameters of the block being generated.
+    raw_params: Vec<Option<ir::Value>>,
+    /// The block of the graph being generated.
+    current: usize,
+    /// The receiver of the send being generated, as a number, if it is a
+    /// Float kept as one.
+    fkey: Option<ir::Value>,
+    /// Whether the frame is being written for a call in line (the
+    /// Floats it needs are made here) and not for the helper (the
+    /// runtime makes them: less code, where time does not matter).
+    calling: bool,
+    /// The allocations counted in a register and not yet on the VM's
+    /// clock ([`Emitter::tally`]): those of Floats kept as numbers.
+    owed: Variable,
+    /// Whether the method keeps any Float as a number: only then is
+    /// anything ever owed.
+    lazy: bool,
+    /// Edges that make Floats on their way: the block that does it, and
+    /// where the edge is.
+    pending: Vec<(ir::Block, usize, usize)>,
     /// The slots the block being generated was given.
     params: Vec<Option<ir::Value>>,
     /// The send being generated.
@@ -1589,6 +1635,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
         b.seal_block(start);
         let regs = b.block_params(start)[0];
         let [base, args, frame, arg_count] = [(); 4].map(|()| b.declare_var(I64));
+        let owed = b.declare_var(I64);
+        let none = b.ins().iconst(I64, 0);
+        b.def_var(owed, none);
+        let lazy = graph.floats.contains(&1);
         let leave = b.create_block();
         let mut signature = Signature::new(call_conv);
         signature.params.extend([AbiParam::new(I64); 4]);
@@ -1627,8 +1677,11 @@ impl<'a, 'u> Emitter<'a, 'u> {
             .iter()
             .map(|block| {
                 let main = b.create_block();
-                for _ in block.live.iter().filter(|&&live| live) {
+                for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
                     b.append_block_param(main, I64);
+                    if block.float[k] {
+                        b.append_block_param(main, ir::types::F64);
+                    }
                 }
                 main
             })
@@ -1685,6 +1738,14 @@ impl<'a, 'u> Emitter<'a, 'u> {
             stubs,
             inner,
             values: vec![None; graph.nodes.len()],
+            raws: vec![None; graph.nodes.len()],
+            raw_params: Vec::new(),
+            current: 0,
+            fkey: None,
+            calling: false,
+            owed,
+            lazy,
+            pending: Vec::new(),
             params: Vec::new(),
             send: None,
             units: graph
@@ -1770,6 +1831,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         // An instruction index no frame is at: the helper then never lets
         // the code go on.
         let expected = self.b.ins().iconst(I64, next.map_or(-1, |n| n as i64));
+        self.tally();
         let call = self.b.ins().call_indirect(
             self.step_signature,
             helper,
@@ -1811,6 +1873,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.switch_to_block(absent);
         self.b.set_cold_block(absent);
         let nothing = self.b.ins().iconst(I64, NO_SUCH_ENTRY as i64);
+        self.tally();
         self.b.ins().return_(&[nothing]);
         let deepest = self.depth.iter().filter(|&&d| d != NO_ENTRY).max();
         self.max_depth = deepest
@@ -1821,6 +1884,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         }
         self.b.switch_to_block(self.leave);
         let zero = self.b.ins().iconst(I64, 0);
+        self.tally();
         self.b.ins().return_(&[zero]);
         self.b.seal_all_blocks();
         self.b.finalize(config);
@@ -1837,10 +1901,26 @@ impl<'a, 'u> Emitter<'a, 'u> {
 
     /// Writes to the frame what `state` says it holds and it does not
     /// hold yet.
+    ///
+    /// A Float kept as a number that has no Float yet gets one now, the
+    /// same in every slot that holds it. The code does not go on with
+    /// such numbers after this: it leaves, or goes on from the frame.
     fn flush(&mut self, block: &Block, state: &State) -> Option<()> {
+        let mut floats: Vec<(Value, ir::Value)> = Vec::new();
         for (k, &v) in state.slots.iter().enumerate() {
             if block.dirty(k, v) {
-                let x = self.val(v)?;
+                let x = if self.graph.float(self.current, v) {
+                    match floats.iter().find(|m| m.0 == v) {
+                        Some(m) => m.1,
+                        None => {
+                            let x = self.boxed(self.raw(v)?, self.val(v)?, self.calling);
+                            floats.push((v, x));
+                            x
+                        }
+                    }
+                } else {
+                    self.val(v)?
+                };
                 self.store_slot(k, x);
             }
         }
@@ -1912,8 +1992,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
         match block.end {
             End::Jump(t) if Some(t) == graph.block_at(block.scope, next) => {
                 self.values[id] = Some(self.b.block_params(done)[0]);
+                if graph.floats[id] != 0 {
+                    self.raws[id] = Some(self.b.block_params(done)[1]);
+                }
                 let (on, args) = self.pass(block.edges.first()?)?;
                 self.b.ins().jump(on, &args);
+                self.settle()?;
             }
             // Nothing answers here.
             End::Framed(t) if t == next => {
@@ -2062,6 +2146,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let both = self.b.ins().iconst(I64, both);
         let table = self.b.ins().iconst(I64, table as i64);
         let helper = self.b.ins().iconst(I64, u.trap as usize as i64);
+        self.tally();
         let call = self.b.ins().call_indirect(
             self.trap_signature,
             helper,
@@ -2160,17 +2245,180 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.def_var(*self.written.get(scope)?, zero);
         let (on, args) = self.pass(block.edges.get(edge)?)?;
         self.b.ins().jump(on, &args);
-        Some(())
+        self.settle()
     }
 
     /// Where an edge leads, and what the block there takes of its slots.
-    fn pass(&self, edge: &Edge) -> Option<(ir::Block, Vec<ir::BlockArg>)> {
+    ///
+    /// A Float kept as a number is passed as one where the block takes
+    /// it so. Where the block takes the Float itself, or takes the
+    /// number in two slots (one object, to be the same in both), the
+    /// Float is made on the way, in a block of the edge's own that
+    /// [`Emitter::settle`] generates once the jump is written.
+    fn pass(&mut self, edge: &Edge) -> Option<(ir::Block, Vec<ir::BlockArg>)> {
         let to = self.graph.blocks.get(edge.to)?;
+        let made = self.to_make(edge)?;
+        if !made.is_empty() {
+            let own = self.b.create_block();
+            let index = self.graph.blocks[self.current]
+                .edges
+                .iter()
+                .position(|e| core::ptr::eq(e, edge))?;
+            self.pending.push((own, self.current, index));
+            return Some((own, Vec::new()));
+        }
         let mut args = Vec::new();
         for (k, _) in to.live.iter().enumerate().filter(|&(_, &live)| live) {
-            args.push(self.val(*edge.slots.get(k)?)?.into());
+            let v = *edge.slots.get(k)?;
+            args.push(self.val(v)?.into());
+            if to.float[k] {
+                args.push(self.raw(v)?.into());
+            }
         }
         Some((self.mains[edge.to], args))
+    }
+
+    /// The numbers whose Floats must be made along `edge`.
+    fn to_make(&self, edge: &Edge) -> Option<Vec<Value>> {
+        let to = self.graph.blocks.get(edge.to)?;
+        let mut seen: Vec<Value> = Vec::new();
+        let mut made: Vec<Value> = Vec::new();
+        for (k, _) in to.live.iter().enumerate().filter(|&(_, &live)| live) {
+            let v = *edge.slots.get(k)?;
+            if !self.graph.float(self.current, v) {
+                if to.float[k] {
+                    return None;
+                }
+                continue;
+            }
+            if (!to.float[k] || seen.contains(&v)) && !made.contains(&v) {
+                made.push(v);
+            }
+            seen.push(v);
+        }
+        Some(made)
+    }
+
+    /// Generates the blocks of the edges that make Floats on their way
+    /// ([`Emitter::pass`]), after the jump along them.
+    fn settle(&mut self) -> Option<()> {
+        while let Some((own, from, index)) = self.pending.pop() {
+            let graph = self.graph;
+            let edge = graph.blocks.get(from)?.edges.get(index)?;
+            let to = graph.blocks.get(edge.to)?;
+            self.b.switch_to_block(own);
+            let mut floats: Vec<(Value, ir::Value)> = Vec::new();
+            for v in self.to_make(edge)? {
+                let x = self.boxed(self.raw(v)?, self.val(v)?, true);
+                floats.push((v, x));
+            }
+            let mut args: Vec<ir::BlockArg> = Vec::new();
+            for (k, _) in to.live.iter().enumerate().filter(|&(_, &live)| live) {
+                let v = *edge.slots.get(k)?;
+                let x = match floats.iter().find(|m| m.0 == v) {
+                    Some(m) => m.1,
+                    None => self.val(v)?,
+                };
+                args.push(x.into());
+                if to.float[k] {
+                    args.push(self.raw(v)?.into());
+                }
+            }
+            self.b.ins().jump(self.mains[edge.to], &args);
+        }
+        Some(())
+    }
+
+    /// The number of `v`, a Float kept as one in the block being
+    /// generated.
+    fn raw(&self, v: Value) -> Option<ir::Value> {
+        match v {
+            Value::Param(k) => *self.raw_params.get(k as usize)?,
+            Value::Node(id) => *self.raws.get(id as usize)?,
+        }
+    }
+
+    /// The Float of the number `raw`: `shadow` if that is one (the Float
+    /// the number came from), else one made now, NaN made canonical. Its
+    /// allocation was counted where the number was computed: here it is
+    /// not, and where there is no room in the nursery the runtime makes
+    /// it ([`MakeFloat`]).
+    fn boxed(&mut self, raw: ir::Value, shadow: ir::Value, here: bool) -> ir::Value {
+        let (f, o) = (Self::flags(), self.u.object);
+        if !here {
+            let (there, done) = (self.b.create_block(), self.b.create_block());
+            self.b.append_block_param(done, I64);
+            self.b
+                .ins()
+                .brif(shadow, done, &[shadow.into()], there, &[]);
+            self.b.switch_to_block(there);
+            self.b.seal_block(there);
+            let bits = self.b.ins().bitcast(I64, MemFlagsData::new(), raw);
+            let helper = self.b.ins().iconst(I64, self.u.make_float as usize as i64);
+            self.tally();
+            let call = self
+                .b
+                .ins()
+                .call_indirect(self.entry_signature, helper, &[self.regs, bits]);
+            let made = self.b.inst_results(call)[0];
+            self.b.ins().jump(done, &[made.into()]);
+            self.b.switch_to_block(done);
+            self.b.seal_block(done);
+            return self.b.block_params(done)[0];
+        }
+        let (make, room, here, there, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.append_block_param(done, I64);
+        self.b.ins().brif(shadow, done, &[shadow.into()], make, &[]);
+        self.b.switch_to_block(make);
+        self.b.seal_block(make);
+        let first = self.reg(REGS_FLOAT_HEADER);
+        self.b.ins().brif(first, room, &[], there, &[]);
+        self.b.switch_to_block(room);
+        self.b.seal_block(room);
+        let at = self.reg(REGS_ALLOC);
+        let limit = self.reg(REGS_ALLOC_LIMIT);
+        let end = self.b.ins().iadd_imm_s(at, 24);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, end, limit);
+        self.b.ins().brif(fits, here, &[], there, &[]);
+        self.b.switch_to_block(here);
+        self.b.seal_block(here);
+        self.b.ins().store(f, end, self.regs, REGS_ALLOC);
+        let elided = self.reg(REGS_ELIDED);
+        let fewer = self.b.ins().iadd_imm_s(elided, -1);
+        self.b.ins().store(f, fewer, self.regs, REGS_ELIDED);
+        let fresh = self.b.ins().iadd_imm_s(at, -i64::from(o.header));
+        self.b.ins().store(f, first, fresh, o.header);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().store(f, zero, fresh, o.size);
+        let nan = self.b.ins().fcmp(FloatCC::Unordered, raw, raw);
+        let canonical = self.b.ins().f64const(f64::NAN);
+        let v = self.b.ins().select(nan, canonical, raw);
+        self.b.ins().store(f, v, fresh, o.slots);
+        self.b.ins().jump(done, &[fresh.into()]);
+        self.b.switch_to_block(there);
+        self.b.seal_block(there);
+        self.b.set_cold_block(there);
+        let bits = self.b.ins().bitcast(I64, MemFlagsData::new(), raw);
+        let helper = self.b.ins().iconst(I64, self.u.make_float as usize as i64);
+        self.tally();
+        let call = self
+            .b
+            .ins()
+            .call_indirect(self.entry_signature, helper, &[self.regs, bits]);
+        let made = self.b.inst_results(call)[0];
+        self.b.ins().jump(done, &[made.into()]);
+        self.b.switch_to_block(done);
+        self.b.seal_block(done);
+        self.b.block_params(done)[0]
     }
 
     /// A block of the graph: where it is entered from the frame, whose
@@ -2187,30 +2435,86 @@ impl<'a, 'u> Emitter<'a, 'u> {
             if !graph.warm[block.ip] {
                 self.b.set_cold_block(stub);
             }
+            // A slot the block takes as a number must hold a Float: the
+            // frame may hold anything there. If it does not, the
+            // interpreter runs the instruction.
             let mut args: Vec<ir::BlockArg> = Vec::new();
+            let mut refuse = None;
             for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
-                args.push(self.load_slot(k).into());
+                let v = self.load_slot(k);
+                args.push(v.into());
+                if block.float[k] {
+                    let other = *refuse.get_or_insert_with(|| self.b.create_block());
+                    let (f, o) = (Self::flags(), u.object);
+                    let tag = self.b.ins().band_imm_u(v, 1);
+                    self.guard(tag, other);
+                    let its = self.b.ins().load(I64, f, v, o.header);
+                    let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
+                    let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
+                    self.guard(float, other);
+                    args.push(self.b.ins().load(ir::types::F64, f, v, o.slots).into());
+                }
             }
             self.b.ins().jump(main, &args);
+            if let Some(other) = refuse {
+                self.b.switch_to_block(other);
+                self.b.set_cold_block(other);
+                self.step(block.ip, block.depth, None)?;
+            }
         }
         // An inlined method's block after a send: from the stack, when the
-        // send called.
+        // send called or the helper sent. What the block takes as a
+        // number must be a Float there too (the send may have answered
+        // anything): if it is not, the frames are written again and the
+        // interpreter goes on.
         if let Some(stub) = self.stubs[index] {
             self.b.switch_to_block(stub);
             let mut args: Vec<ir::BlockArg> = Vec::new();
+            let mut refuse = None;
             for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
-                args.push(self.load_slot(k).into());
+                let v = self.load_slot(k);
+                args.push(v.into());
+                if block.float[k] {
+                    let other = *refuse.get_or_insert_with(|| self.b.create_block());
+                    let (f, o) = (Self::flags(), u.object);
+                    let tag = self.b.ins().band_imm_u(v, 1);
+                    self.guard(tag, other);
+                    let its = self.b.ins().load(I64, f, v, o.header);
+                    let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
+                    let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
+                    self.guard(float, other);
+                    args.push(self.b.ins().load(ir::types::F64, f, v, o.slots).into());
+                }
             }
             self.b.ins().jump(main, &args);
+            if let Some(other) = refuse {
+                self.b.switch_to_block(other);
+                self.b.set_cold_block(other);
+                let state = State {
+                    ip: block.ip,
+                    slots: vec![Value::Param(0); block.depth],
+                };
+                self.trap(block, &state, None)?;
+            }
         }
         self.b.switch_to_block(main);
         let given = self.b.block_params(main).to_vec();
         let mut given = given.into_iter();
+        self.current = index;
+        let mut raws = vec![None; block.live.len()];
         self.params = block
             .live
             .iter()
-            .map(|&live| if live { given.next() } else { None })
+            .enumerate()
+            .map(|(k, &live)| {
+                let v = if live { given.next() } else { None };
+                if live && block.float[k] {
+                    raws[k] = given.next();
+                }
+                v
+            })
             .collect();
+        self.raw_params = raws;
         for id in block.nodes.clone() {
             let node = &graph.nodes[id];
             let v = match node.op {
@@ -2250,6 +2554,37 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     self.b.seal_block(fast);
                     let args = self.b.use_var(self.args);
                     self.b.ins().load(I64, Self::flags(), args, -(8 * p as i32))
+                }
+                Op::Made { copied } => {
+                    let state = node.state.as_ref()?;
+                    let (ip, d) = (state.ip, state.slots.len());
+                    let Some((_, 1, Flow::Closure { after, .. })) = effect(&u, ip) else {
+                        return None;
+                    };
+                    let arity = (u.bytes[ip + 1] & 15) as usize;
+                    let held = state.slots[d.checked_sub(copied)?..]
+                        .iter()
+                        .map(|&v| self.val(v))
+                        .collect::<Option<Vec<_>>>()?;
+                    let slow = self.b.create_block();
+                    let c = self.make(ip, &held, arity, slow);
+                    let on = self.b.create_block();
+                    self.b.ins().jump(on, &[]);
+                    // No room, or no leave to allocate: the interpreter's,
+                    // on the frame, which is also where the frame is
+                    // entered at this instruction.
+                    self.b.switch_to_block(slow);
+                    self.b.seal_block(slow);
+                    self.b.set_cold_block(slow);
+                    self.flush(block, state)?;
+                    let post = (*self.posts.get(ip)?)?;
+                    self.b.ins().jump(post, &[]);
+                    self.b.switch_to_block(post);
+                    self.b.set_cold_block(post);
+                    self.step(ip, d, Some(after))?;
+                    self.b.switch_to_block(on);
+                    self.b.seal_block(on);
+                    c
                 }
                 Op::Copied { closure, index } => {
                     let o = u.object;
@@ -2309,11 +2644,42 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 }
                 Op::Small { k, x, y } => {
                     let next = node.state.as_ref()?.ip + 1;
+                    // A Float kept as a number is no SmallInteger (the
+                    // word beside it may be 0): the send.
+                    let floats = graph.float(index, x) || graph.float(index, y);
                     let (x, y) = (self.val(x)?, self.val(y)?);
                     let (slow, done) = (self.b.create_block(), self.b.create_block());
                     self.b.append_block_param(done, I64);
-                    let v = self.small(176 + k, x, y, slow);
-                    self.b.ins().jump(done, &[v.into()]);
+                    if graph.floats[id] != 0 {
+                        self.b.append_block_param(done, ir::types::F64);
+                    }
+                    if floats {
+                        self.b.ins().jump(slow, &[]);
+                    } else if graph.floats[id] != 0 {
+                        // Compiled for Floats, on the word of its
+                        // feedback alone: two SmallIntegers, which leave
+                        // none, have the code compiled again without
+                        // that. The helper sends, this once.
+                        let both = self.b.ins().bor(x, y);
+                        let tag = self.b.ins().band_imm_u(both, 1);
+                        let small = self.b.create_block();
+                        self.b.ins().brif(tag, slow, &[], small, &[]);
+                        self.b.switch_to_block(small);
+                        self.b.seal_block(small);
+                        self.b.set_cold_block(small);
+                        let helper = self.b.ins().iconst(I64, u.not_float as usize as i64);
+                        let code = self.b.ins().iconst(I64, self.u.index as i64);
+                        self.tally();
+                        self.b.ins().call_indirect(
+                            self.entry_signature,
+                            helper,
+                            &[self.regs, code],
+                        );
+                        self.b.ins().jump(slow, &[]);
+                    } else {
+                        let v = self.small(176 + k, x, y, slow);
+                        self.b.ins().jump(done, &[v.into()]);
+                    }
                     // Other operands: the send.
                     self.b.switch_to_block(slow);
                     self.b.seal_block(slow);
@@ -2324,6 +2690,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     let next = state.ip + instruction_length(u.bytes[state.ip]);
                     let done = self.b.create_block();
                     self.b.append_block_param(done, I64);
+                    if graph.floats[id] != 0 {
+                        self.b.append_block_param(done, ir::types::F64);
+                    }
                     return self.send(index, id, done, next);
                 }
             };
@@ -2337,6 +2706,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     self.retire(block.scope)?;
                 }
                 self.b.ins().jump(on, &args);
+                self.settle()?;
             }
             // A send ends its block itself.
             End::Framed(_) => return None,
@@ -2366,6 +2736,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 // A non-boolean: where the frame goes then is not known here.
                 self.flush(block, state)?;
                 self.trap(block, state, None)?;
+                self.settle()?;
             }
             End::Return(answer) => {
                 let result = match answer {
@@ -2442,6 +2813,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     Some(edge) => {
                         let (on, args) = self.pass(edge)?;
                         self.b.ins().jump(on, &args);
+                        self.settle()?;
                     }
                     None => {
                         let result = match answer {
@@ -2631,6 +3003,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let below = self.b.ins().iadd_imm_s(frame, -i64::from(u.frame.size));
         self.b.ins().store(f, below, self.regs, REGS_FRAME);
         let returned = self.b.ins().iconst(I64, RETURNED as i64);
+        self.tally();
         self.b.ins().return_(&[returned]);
     }
     /// The instruction at `ip`, one that ends its block with
@@ -2892,6 +3265,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let below = self.b.ins().iadd_imm_s(home, -size);
                 self.b.ins().store(f, below, self.regs, REGS_FRAME);
                 let unwound = self.b.ins().iconst(I64, UNWOUND as i64);
+                self.tally();
                 self.b.ins().return_(&[unwound]);
                 self.b.switch_to_block(slow);
                 self.b.seal_block(slow);
@@ -2912,37 +3286,22 @@ impl<'a, 'u> Emitter<'a, 'u> {
         Some(())
     }
 
-    /// Makes a closure in line: the instruction at `ip` of the method of
-    /// `scope`, whose frame the variables name and whose stack holds its
-    /// `d` slots. The closure holds the top `copied` of them, takes
-    /// `arity` arguments, and its body ends before `after`, where the
-    /// code goes on from the stack. The frame's activation makes the
-    /// closure, and is made first if the frame has none. With no room in
-    /// the nursery, the helper's.
-    ///
-    /// For an inlined scope the frame is the one [`Emitter::record`]
-    /// wrote, not yet pushed: it is pushed only for the helper.
-    fn closure(
-        &mut self,
-        scope: usize,
-        ip: usize,
-        d: usize,
-        copied: usize,
-        arity: usize,
-        after: usize,
-    ) -> Option<()> {
+    /// A closure of the frame the variables name, made here: the one the
+    /// instruction at `ip` makes, holding `held` and taking `arity`
+    /// arguments. The frame's activation makes it, and is made first if
+    /// the frame has none. Nothing is read from the frame's slots or
+    /// written to them. With no room in the nursery, or no leave to
+    /// allocate, to `slow`, nothing changed.
+    fn make(&mut self, ip: usize, held: &[ir::Value], arity: usize, slow: ir::Block) -> ir::Value {
         let u = self.u;
         let next = ip + 4;
         let (f, o, fl) = (Self::flags(), u.object, u.frame);
-        if copied > d {
-            return None;
-        }
         let word = |k: usize| o.slots + 8 * k as i32;
-        let slow = self.b.create_block();
         let activation_header = self.reg(REGS_ACTIVATION_HEADER);
         self.guard(activation_header, slow);
         let closure_header = self.reg(REGS_CLOSURE_HEADER);
         self.guard(closure_header, slow);
+        let copied = held.len();
         let closure_words = 2 + o.closure_copied + copied;
         let most = 8 * (2 + o.activation_words + closure_words) as i64;
         let most = self.b.ins().iconst(I64, most);
@@ -2999,10 +3358,42 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.ins().store(f, start, c, word(o.closure_initial_ip));
         let count = self.b.ins().iconst(I64, (arity as i64) << 1);
         self.b.ins().store(f, count, c, word(o.closure_num_args));
-        for k in 0..copied {
-            let v = self.load_slot(d - copied + k);
+        for (k, &v) in held.iter().enumerate() {
             self.b.ins().store(f, v, c, word(o.closure_copied + k));
         }
+        c
+    }
+
+    /// Makes a closure in line: the instruction at `ip` of the method of
+    /// `scope`, whose frame the variables name and whose stack holds its
+    /// `d` slots. The closure holds the top `copied` of them, takes
+    /// `arity` arguments, and its body ends before `after`, where the
+    /// code goes on from the stack. The frame's activation makes the
+    /// closure, and is made first if the frame has none. With no room in
+    /// the nursery, the helper's.
+    ///
+    /// For an inlined scope the frame is the one [`Emitter::record`]
+    /// wrote, not yet pushed: it is pushed only for the helper.
+    fn closure(
+        &mut self,
+        scope: usize,
+        ip: usize,
+        d: usize,
+        copied: usize,
+        arity: usize,
+        after: usize,
+    ) -> Option<()> {
+        let u = self.u;
+        let f = Self::flags();
+        if copied > d {
+            return None;
+        }
+        let slow = self.b.create_block();
+        let frame = self.b.use_var(self.frame);
+        let held: Vec<ir::Value> = (0..copied)
+            .map(|k| self.load_slot(d - copied + k))
+            .collect();
+        let c = self.make(ip, &held, arity, slow);
         self.store_slot(d - copied, c);
         if scope == 0 {
             self.next(after)?;
@@ -3024,6 +3415,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let at = self.b.ins().iconst(I64, ip as i64);
         let depth = self.b.ins().iconst(I64, d as i64);
         let expected = self.b.ins().iconst(I64, after as i64);
+        self.tally();
         let call = self.b.ins().call_indirect(
             self.step_signature,
             helper,
@@ -3040,6 +3432,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// Goes on if compiled code may allocate `objects` objects of `bytes`
     /// bytes in all here; else to `slow`. Nothing is changed.
     fn reserve(&mut self, bytes: ir::Value, objects: i64, slow: ir::Block) {
+        self.tally();
         let allowance = self.reg(REGS_ALLOWANCE);
         let may = self
             .b
@@ -3118,6 +3511,48 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let o = self.u.object;
         let f = Self::flags();
         let n = s.args;
+        // A receiver that is a Float kept as a number: the case that is
+        // for a Float, if it works on the number; no dispatch (the word
+        // beside the number may be 0).
+        if s.ordinary {
+            let send = self.send?;
+            let state = self.graph.nodes[send.node].state.as_ref()?;
+            let v = *state.slots.get(d.checked_sub(1 + n)?)?;
+            if self.graph.float(send.block, v) {
+                let (raw, shadow) = (self.raw(v)?, self.val(v)?);
+                let slow = self.b.create_block();
+                let case = s.cases.iter().position(|c| {
+                    c.lineage != SMALL
+                        && c.path.is_none()
+                        && matches!(
+                            c.action,
+                            Action::Float(_)
+                                | Action::Compare(_)
+                                | Action::Sqrt
+                                | Action::Truncate
+                                | Action::FloatItself
+                        )
+                });
+                match case {
+                    Some(k) if s.mega == 0 => {
+                        self.send.as_mut()?.case = k;
+                        self.fkey = Some(raw);
+                        let done = self.action(s.cases[k].action, s, shadow, None, d, next, slow);
+                        self.fkey = None;
+                        done?;
+                    }
+                    _ => {
+                        self.b.ins().jump(slow, &[]);
+                    }
+                }
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                let framed = self.frame()?;
+                self.b.ins().jump(framed, &[]);
+                return Some(());
+            }
+        }
         let key = if s.ordinary {
             self.operand(d.checked_sub(1 + n)?)?
         } else {
@@ -3466,6 +3901,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
             }
         }
         let masked = |e: &mut Self, mask: u64, want: u64| {
+            // A receiver kept as a number is a Float.
+            if e.fkey.is_some() && want == o.float {
+                return Some(());
+            }
             let header = header?;
             let bits = e.b.ins().band_imm_u(header, mask as i64);
             let same = e.b.ins().icmp_imm_u(IntCC::Equal, bits, want as i64);
@@ -3503,6 +3942,16 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 }
             }
             Action::Itself => self.answer(key),
+            // The Float and its number: the answer is the receiver.
+            Action::FloatItself => {
+                let send = self.send?;
+                if self.graph.floats[send.node] == 0 {
+                    return self.answer(key);
+                }
+                let raw = self.receiver_number(key);
+                self.b.ins().jump(send.done, &[key.into(), raw.into()]);
+                Some(())
+            }
             Action::Size => {
                 if n != 0 {
                     return None;
@@ -3656,6 +4105,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let a = self.b.ins().iadd_imm_s(key, slots);
                 let b = self.b.ins().iadd_imm_s(other, slots);
                 let join = self.b.ins().iconst(I64, join as *const () as usize as i64);
+                self.tally();
                 self.b
                     .ins()
                     .call_indirect(self.resume_signature, join, &[to, a, la, b, lb]);
@@ -3668,17 +4118,15 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     return None;
                 }
                 masked(self, o.code_mask, o.float)?;
-                let other = self.operand(d - 1)?;
-                let y = self.number(other, slow);
-                let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
+                let y = self.number_at(d - 1, slow)?;
+                let x = self.receiver_number(key);
                 let v = match operation {
                     Arithmetic::Add => self.b.ins().fadd(x, y),
                     Arithmetic::Subtract => self.b.ins().fsub(x, y),
                     Arithmetic::Multiply => self.b.ins().fmul(x, y),
                     Arithmetic::Divide => self.b.ins().fdiv(x, y),
                 };
-                let fresh = self.float(v, slow);
-                self.answer(fresh)
+                self.answer_float(v, slow)
             }
             Action::AsFloat => {
                 if n != 0 || header.is_some() {
@@ -3686,25 +4134,38 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 }
                 let integer = self.b.ins().sshr_imm_u(key, 1);
                 let v = self.b.ins().fcvt_from_sint(ir::types::F64, integer);
-                let fresh = self.float(v, slow);
-                self.answer(fresh)
+                self.answer_float(v, slow)
             }
             Action::SmallFloat(operation) => {
                 if n != 1 || header.is_some() {
                     return None;
                 }
-                let other = self.operand(d - 1)?;
-                let tag = self.b.ins().band_imm_u(other, 1);
-                self.guard(tag, slow);
-                let its = self.b.ins().load(I64, f, other, o.header);
-                let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
-                let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
-                self.guard(float, slow);
-                // Room for both Floats before either is made.
+                let send = self.send?;
+                let state = self.graph.nodes[send.node].state.as_ref()?;
+                let argument = *state.slots.get(d - 1)?;
+                let y = if self.graph.float(send.block, argument) {
+                    self.raw(argument)?
+                } else {
+                    let other = self.operand(d - 1)?;
+                    let tag = self.b.ins().band_imm_u(other, 1);
+                    self.guard(tag, slow);
+                    let its = self.b.ins().load(I64, f, other, o.header);
+                    let bits = self.b.ins().band_imm_u(its, o.code_mask as i64);
+                    let float = self.b.ins().icmp_imm_u(IntCC::Equal, bits, o.float as i64);
+                    self.guard(float, slow);
+                    self.b.ins().load(ir::types::F64, f, other, o.slots)
+                };
+                // Both Floats are counted, and there is room for both,
+                // before either is made.
                 let first = self.reg(REGS_FLOAT_HEADER);
                 self.guard(first, slow);
-                let bytes = self.b.ins().iconst(I64, 2 * 24);
-                self.reserve(bytes, 2, slow);
+                let kept = self.graph.floats[send.node] == 1;
+                if kept {
+                    self.count_unmade(2, slow);
+                } else {
+                    let bytes = self.b.ins().iconst(I64, 2 * 24);
+                    self.reserve(bytes, 2, slow);
+                }
                 // The method's frame is not pushed; it takes its serial
                 // number all the same.
                 let serials = self.reg(REGS_SERIAL);
@@ -3713,15 +4174,25 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.b.ins().store(f, after, serials, 0);
                 let integer = self.b.ins().sshr_imm_u(key, 1);
                 let x = self.b.ins().fcvt_from_sint(ir::types::F64, integer);
-                self.fresh_float(x);
-                let y = self.b.ins().load(ir::types::F64, f, other, o.slots);
                 let v = match operation {
                     Arithmetic::Add => self.b.ins().fadd(x, y),
                     Arithmetic::Subtract => self.b.ins().fsub(x, y),
                     Arithmetic::Multiply => self.b.ins().fmul(x, y),
                     Arithmetic::Divide => return None,
                 };
+                if kept {
+                    // Neither is made: the first nothing ever sees, the
+                    // second is kept as its number.
+                    let zero = self.b.ins().iconst(I64, 0);
+                    self.b.ins().jump(send.done, &[zero.into(), v.into()]);
+                    return Some(());
+                }
+                self.fresh_float(x);
                 let fresh = self.fresh_float(v);
+                if self.graph.floats[send.node] != 0 {
+                    self.b.ins().jump(send.done, &[fresh.into(), v.into()]);
+                    return Some(());
+                }
                 self.answer(fresh)
             }
             Action::SmallCompare(comparison) => {
@@ -3753,10 +4224,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     return None;
                 }
                 masked(self, o.code_mask, o.float)?;
-                let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
+                let x = self.receiver_number(key);
                 let v = self.b.ins().sqrt(x);
-                let fresh = self.float(v, slow);
-                self.answer(fresh)
+                self.answer_float(v, slow)
             }
             Action::Truncate => {
                 // Toward zero. A whole part that is no SmallInteger, and
@@ -3765,7 +4235,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     return None;
                 }
                 masked(self, o.code_mask, o.float)?;
-                let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
+                let x = self.receiver_number(key);
                 let least = self.b.ins().f64const(-((1u64 << 62) as f64));
                 let most = self.b.ins().f64const((1u64 << 62) as f64);
                 let above = self.b.ins().fcmp(FloatCC::GreaterThan, x, least);
@@ -3789,6 +4259,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 };
                 let function = self.b.ins().iconst(I64, function as i64);
                 let zero = self.b.ins().iconst(I64, 0);
+                self.tally();
                 let call = self.b.ins().call_indirect(
                     self.resume_signature,
                     function,
@@ -3799,8 +4270,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     .b
                     .ins()
                     .bitcast(ir::types::F64, MemFlagsData::new(), bits);
-                let fresh = self.float(v, slow);
-                self.answer(fresh)
+                self.answer_float(v, slow)
             }
             Action::CopyString => {
                 // The bytes from the first position to the last, counted
@@ -3849,6 +4319,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 let a = self.b.ins().iadd(a, before);
                 let zero = self.b.ins().iconst(I64, 0);
                 let join = self.b.ins().iconst(I64, join as *const () as usize as i64);
+                self.tally();
                 self.b.ins().call_indirect(
                     self.resume_signature,
                     join,
@@ -3900,6 +4371,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     .b
                     .ins()
                     .iconst(I64, same_bytes as *const () as usize as i64);
+                self.tally();
                 let call = self.b.ins().call_indirect(
                     self.resume_signature,
                     same,
@@ -3920,9 +4392,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     return None;
                 }
                 masked(self, o.code_mask, o.float)?;
-                let other = self.operand(d - 1)?;
-                let y = self.number(other, slow);
-                let x = self.b.ins().load(ir::types::F64, f, key, o.slots);
+                let y = self.number_at(d - 1, slow)?;
+                let x = self.receiver_number(key);
                 let condition = match comparison {
                     Comparison::Less => FloatCC::LessThan,
                     Comparison::Greater => FloatCC::GreaterThan,
@@ -3981,6 +4452,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.b.seal_block(miss);
                 self.b.set_cold_block(miss);
                 let learn = self.b.ins().iconst(I64, self.u.learn as usize as i64);
+                self.tally();
                 self.b
                     .ins()
                     .call_indirect(self.entry_signature, learn, &[self.regs, key]);
@@ -4032,6 +4504,93 @@ impl<'a, 'u> Emitter<'a, 'u> {
             }
             Action::Call { code, locals } => {
                 self.calling(d, |e, d, slow| e.call(s, key, code, locals, d, next, slow))
+            }
+        }
+    }
+
+    /// The receiver of a Float's native as a number: what it was kept as,
+    /// or the value of the Float `key`.
+    fn receiver_number(&mut self, key: ir::Value) -> ir::Value {
+        match self.fkey {
+            Some(raw) => raw,
+            None => self
+                .b
+                .ins()
+                .load(ir::types::F64, Self::flags(), key, self.u.object.slots),
+        }
+    }
+
+    /// [`Emitter::number`] of slot `k` of the frame before the send being
+    /// generated: what it was kept as, if it is a Float kept as a number.
+    fn number_at(&mut self, k: usize, slow: ir::Block) -> Option<ir::Value> {
+        let send = self.send?;
+        let state = self.graph.nodes[send.node].state.as_ref()?;
+        let v = *state.slots.get(k)?;
+        if self.graph.float(send.block, v) {
+            return self.raw(v);
+        }
+        let other = self.val(v)?;
+        Some(self.number(other, slow))
+    }
+
+    /// Counts the allocations of `n` Floats that are not made, if the
+    /// clock allows as many; else to `slow`, nothing counted. They are
+    /// counted in a register: the VM's clock has them when it is next
+    /// looked at ([`Emitter::tally`]).
+    fn count_unmade(&mut self, n: i64, slow: ir::Block) {
+        let allowance = self.reg(REGS_ALLOWANCE);
+        let owed = self.b.use_var(self.owed);
+        let more = self.b.ins().iadd_imm_s(owed, n);
+        let may = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, allowance, more);
+        self.guard(may, slow);
+        self.b.def_var(self.owed, more);
+    }
+
+    /// Puts on the VM's clock the allocations counted in a register
+    /// ([`Emitter::count_unmade`]). Before anything looks at the clock:
+    /// an allocation in line, any call, leaving the code.
+    fn tally(&mut self) {
+        if !self.lazy {
+            return;
+        }
+        let f = Self::flags();
+        let owed = self.b.use_var(self.owed);
+        let allowance = self.reg(REGS_ALLOWANCE);
+        let less = self.b.ins().isub(allowance, owed);
+        self.b.ins().store(f, less, self.regs, REGS_ALLOWANCE);
+        let elided = self.reg(REGS_ELIDED);
+        let more = self.b.ins().iadd(elided, owed);
+        self.b.ins().store(f, more, self.regs, REGS_ELIDED);
+        let none = self.b.ins().iconst(I64, 0);
+        self.b.def_var(self.owed, none);
+    }
+
+    /// The send being generated answers the Float of the number `v`: a
+    /// fresh one, or, where the answer is kept as a number, the number,
+    /// its allocation counted and no Float made; to `slow`, nothing
+    /// done, where that cannot be done here.
+    fn answer_float(&mut self, v: ir::Value, slow: ir::Block) -> Option<()> {
+        let send = self.send?;
+        match self.graph.floats[send.node] {
+            0 => {
+                let fresh = self.float(v, slow);
+                self.answer(fresh)
+            }
+            1 => {
+                let first = self.reg(REGS_FLOAT_HEADER);
+                self.guard(first, slow);
+                self.count_unmade(1, slow);
+                let zero = self.b.ins().iconst(I64, 0);
+                self.b.ins().jump(send.done, &[zero.into(), v.into()]);
+                Some(())
+            }
+            _ => {
+                let fresh = self.float(v, slow);
+                self.b.ins().jump(send.done, &[fresh.into(), v.into()]);
+                Some(())
             }
         }
     }
@@ -4237,6 +4796,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.ins().store(f, callee, self.regs, REGS_FRAME);
         let less = self.b.ins().iadd_imm_s(room, -1);
         self.b.ins().store(f, less, self.regs, REGS_ROOM);
+        self.tally();
         let call = self
             .b
             .ins()
@@ -4286,6 +4846,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let shape = (d | n << 16 | count << 24 | present << 31 | next << 32) as i64;
         let shape = self.b.ins().iconst(I64, shape);
         let helper = self.b.ins().iconst(I64, self.u.invoke as usize as i64);
+        self.tally();
         let call = self.b.ins().call_indirect(
             self.invoke_signature,
             helper,
@@ -4383,6 +4944,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.b.set_cold_block(miss);
         }
         let unwound = self.b.ins().iconst(I64, UNWOUND as i64);
+        self.tally();
         self.b.ins().return_(&[unwound]);
         self.b.switch_to_block(other);
         self.b.seal_block(other);
@@ -4399,6 +4961,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let depth = self.depth_at(scope, next)?;
         let depth = self.b.ins().iconst(I64, i64::from(depth));
         let epoch = self.b.ins().iconst(I64, self.u.epoch as i64);
+        self.tally();
         let call = self.b.ins().call_indirect(
             self.resume_signature,
             helper,
@@ -4575,6 +5138,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.ins().store(f, callee, self.regs, REGS_FRAME);
         let less = self.b.ins().iadd_imm_s(room, -1);
         self.b.ins().store(f, less, self.regs, REGS_ROOM);
+        self.tally();
         let call = self
             .b
             .ins()
@@ -4669,8 +5233,11 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let bytes = self.u.bytes;
         self.graph.blocks.iter().any(|b| {
             b.scope == 0
-                && matches!(&b.end, End::Out { state, .. }
+                && (matches!(&b.end, End::Out { state, .. }
                     if bytes.get(state.ip) == Some(&op::PUSH_CLOSURE))
+                    || b.nodes
+                        .clone()
+                        .any(|id| matches!(self.graph.nodes[id].op, Op::Made { .. })))
         })
     }
 
@@ -4721,7 +5288,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
         d: usize,
         call: impl FnOnce(&mut Self, usize, ir::Block) -> Option<()>,
     ) -> Option<()> {
-        let slow = self.frame()?;
+        self.calling = true;
+        let slow = self.frame();
+        self.calling = false;
+        let slow = slow?;
         let send = self.send?;
         let index = self.graph.blocks[send.block].scope;
         if index == 0 {
@@ -4804,6 +5374,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let depth = self.depth_at(index, next)?;
         let depth = self.b.ins().iconst(I64, i64::from(depth));
         let never = self.b.ins().iconst(I64, -1);
+        self.tally();
         self.b
             .ins()
             .call_indirect(self.step_signature, helper, &[self.regs, ip, depth, never]);
@@ -4989,6 +5560,9 @@ mod tests {
             resume: never_resume,
             invoke: invoking,
             learn: never_learn,
+            make_float: never_learn,
+            not_float: never_learn,
+            speculate: false,
             epoch: 0,
             sites: &[],
             object: ObjectLayout {
@@ -5060,6 +5634,7 @@ mod tests {
             megas: core::ptr::null(),
             string_header: 0,
             float_header: 0,
+            elided: 0,
         }
     }
 

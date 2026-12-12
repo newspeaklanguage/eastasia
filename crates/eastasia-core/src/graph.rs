@@ -117,6 +117,16 @@ pub enum Op {
         /// Which value.
         index: usize,
     },
+    /// A closure the method compiled makes, holding the top `copied`
+    /// slots of the frame before it ([`Node::state`]): made here from
+    /// those values, the frame's slots not written, where there is room;
+    /// otherwise on the frame, by the interpreter, and the code goes on
+    /// from what the frame holds. The node is its block's last, and the
+    /// instruction is an entry ([`Graph::out`]).
+    Made {
+        /// How many values it holds.
+        copied: usize,
+    },
     /// A local kept in an Array that closures share: element `index` of
     /// `vector`, if that is an Array with such an element. Otherwise the
     /// code leaves to the interpreter ([`Node::state`]).
@@ -298,6 +308,10 @@ pub struct Block {
     /// the closure it holds, if it is known to hold one, whichever way
     /// the block is entered.
     pub known: Vec<Option<(usize, usize)>>,
+    /// For each slot on entry: whether the block takes it as a Float kept
+    /// as a number ([`Graph::floats`]): the number, and beside it the
+    /// Float itself if there is one yet, else 0.
+    pub float: Vec<bool>,
     /// Whether the block's send has been looked at for a closure's body
     /// to inline.
     seen: bool,
@@ -363,6 +377,11 @@ pub struct Graph {
     pub warm: Vec<bool>,
     /// The most slots there are anywhere.
     pub deepest: usize,
+    /// For each node: 0, or that its value is a Float kept as a number,
+    /// with the Float itself beside it if there is one yet; 2 if the
+    /// Float is made where the number is computed, because something
+    /// takes it as an object ([`Graph::kinds`]).
+    pub floats: Vec<u8>,
 }
 
 /// The longest method inlined, in bytes of code.
@@ -548,6 +567,7 @@ impl Graph {
             out: vec![false; n],
             warm,
             deepest: 0,
+            floats: Vec::new(),
         };
         let mut candidates = std::collections::VecDeque::new();
         for start in 0..n {
@@ -570,6 +590,7 @@ impl Graph {
         }
         g.clean();
         g.live();
+        g.kinds(u)?;
         Some(g)
     }
 
@@ -1046,6 +1067,21 @@ impl Graph {
                             next: after,
                         };
                     }
+                    op::PUSH_CLOSURE
+                        if matches!(flow, Flow::Closure { copied, after }
+                            if copied <= slots.len() && self.block_at(scope, after).is_some()) =>
+                    {
+                        let Flow::Closure { copied, after } = flow else {
+                            return None;
+                        };
+                        let v = self.node(Op::Made { copied }, Some(state(&slots)));
+                        slots.truncate(slots.len() - copied);
+                        slots.push(v);
+                        self.out[ip] = true;
+                        let to = self.block_at(scope, after)?;
+                        edges.push(Edge { to, slots });
+                        break End::Jump(to);
+                    }
                     _ => {
                         if inlined {
                             return None;
@@ -1190,6 +1226,7 @@ impl Graph {
             live: vec![false; entry],
             clean: vec![true; entry],
             known: vec![None; entry],
+            float: vec![false; entry],
             seen: false,
         })
     }
@@ -1248,8 +1285,17 @@ impl Graph {
         type Way = (usize, usize, Vec<Value>, Option<(usize, (usize, usize))>);
         let mut flows: Vec<Way> = Vec::new();
         for (p, b) in self.blocks.iter().enumerate() {
-            for e in &b.edges {
-                flows.push((p, e.to, e.slots.clone(), None));
+            // A closure made from values is in the slot its edge gives.
+            let made = b.nodes.clone().last().and_then(|id| {
+                match (self.nodes[id].op, &self.nodes[id].state) {
+                    (Op::Made { copied }, Some(state)) => {
+                        Some((state.slots.len().checked_sub(copied)?, (b.scope, state.ip)))
+                    }
+                    _ => None,
+                }
+            });
+            for (k, e) in b.edges.iter().enumerate() {
+                flows.push((p, e.to, e.slots.clone(), made.filter(|_| k == 0)));
             }
             let u = self.unit_of(unit, b.scope)?;
             if let Some(node) = b.nodes.clone().last().map(|id| &self.nodes[id])
@@ -1341,6 +1387,299 @@ impl Graph {
                     _ => None,
                 })
                 .collect();
+        }
+        Some(())
+    }
+
+    /// Whether `v`, in block `b`, is a Float kept as a number.
+    pub fn float(&self, b: usize, v: Value) -> bool {
+        match v {
+            Value::Param(k) => self.blocks[b].float.get(k as usize) == Some(&true),
+            Value::Node(id) => self.floats.get(id as usize).is_some_and(|&f| f != 0),
+        }
+    }
+
+    /// Finds the Floats that are kept as numbers ([`Graph::floats`],
+    /// [`Block::float`]).
+    ///
+    /// A send answers one if every case that answers here computes a
+    /// Float (or is a Float answering itself); an arithmetic instruction,
+    /// besides, only if its receiver is one, since two SmallIntegers
+    /// answer another. A block takes a slot as one if every edge into it
+    /// gives one there; an inlined method's block after a send is also
+    /// come to from the stack, which then holds what the send's block had
+    /// below the operands, so that must be one too. (What a send left on
+    /// the stack as its answer, and anything in the frame when the code
+    /// is entered, is looked at where it is read.)
+    ///
+    /// Such a number has no Float until the code leaves or passes it to a
+    /// block that takes an object. An object is the same wherever it is
+    /// seen, so a value that anything here takes as an object (to store
+    /// it, compare it for identity, answer it, send it something that is
+    /// not Float arithmetic) has its Float made where it is computed, as
+    /// every Float was before; and so has every value that may be that
+    /// one, back through the blocks' parameters.
+    fn kinds(&mut self, unit: &Unit) -> Option<()> {
+        let produces = |a: Action| {
+            matches!(
+                a,
+                Action::Float(_)
+                    | Action::SmallFloat(_)
+                    | Action::AsFloat
+                    | Action::Sqrt
+                    | Action::FloatItself
+            )
+        };
+        let takes = |a: Action| {
+            matches!(
+                a,
+                Action::Float(_)
+                    | Action::Compare(_)
+                    | Action::SmallFloat(_)
+                    | Action::Call { .. }
+                    | Action::Value
+            )
+        };
+        // Each send: its block, node, receiver and arguments, whether it
+        // may answer a number, and whether its receiver and its arguments
+        // are taken as objects.
+        struct Sent {
+            block: usize,
+            node: usize,
+            receiver: Option<Value>,
+            arguments: Vec<Value>,
+            small: bool,
+            answers: bool,
+            object: (bool, bool),
+        }
+        let mut sends = Vec::new();
+        // The ways into a block from the stack: from which block, and how
+        // many slots it kept.
+        let mut flows: Vec<(usize, usize, Vec<Value>)> = Vec::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            let u = self.unit_of(unit, block.scope)?;
+            if let Some(id) = block.nodes.clone().last()
+                && let (Op::Send { .. } | Op::Small { .. }, Some(state)) =
+                    (self.nodes[id].op, &self.nodes[id].state)
+            {
+                let site = u
+                    .sites
+                    .binary_search_by_key(&state.ip, |c| c.ip)
+                    .ok()
+                    .map(|k| &u.sites[k]);
+                let d = state.slots.len();
+                let (receiver, taken, small) = match self.nodes[id].op {
+                    Op::Small { x, .. } => (Some(x), 2, true),
+                    Op::Send { taken, .. } => (
+                        site.filter(|s| s.ordinary)
+                            .and_then(|_| state.slots.get(d.checked_sub(taken)?).copied()),
+                        taken,
+                        false,
+                    ),
+                    _ => return None,
+                };
+                let keep = d.checked_sub(taken)?;
+                let arguments = state.slots[d - site.map_or(1, |s| s.args).min(taken)..].to_vec();
+                let direct = |s: &&crate::jit::Site| {
+                    s.cases
+                        .iter()
+                        .filter(|c| !c.action.on_frame())
+                        .map(|c| c.action)
+                        .collect::<Vec<_>>()
+                };
+                let answers = site.as_ref().is_some_and(|s| {
+                    let direct = direct(s);
+                    s.mega == 0 && !direct.is_empty() && direct.iter().all(|&a| produces(a))
+                });
+                // (A Float that answers itself is the answer: both are
+                // the one object.)
+                let object = match site {
+                    Some(s) => (
+                        s.mega != 0
+                            || s.cases
+                                .iter()
+                                .any(|c| matches!(c.action, Action::Itself | Action::FloatItself)),
+                        s.mega != 0 || s.cases.iter().any(|c| !takes(c.action)),
+                    ),
+                    // No feedback: the helper sends, from the stack.
+                    None => (false, false),
+                };
+                sends.push(Sent {
+                    block: b,
+                    node: id,
+                    receiver,
+                    arguments,
+                    small,
+                    answers,
+                    object,
+                });
+                let next = state.ip + instruction_length(u.bytes[state.ip]);
+                if let Some(t) = self.block_at(block.scope, next) {
+                    flows.push((b, t, state.slots[..keep].to_vec()));
+                }
+            }
+            if let End::Closure { state, next } = &block.end
+                && let Some(t) = self.block_at(block.scope, *next)
+            {
+                let (taken, _, _) = effect(&u, state.ip)?;
+                let keep = state.slots.len().checked_sub(taken)?;
+                flows.push((b, t, state.slots[..keep].to_vec()));
+            }
+        }
+        let mut nodes = vec![false; self.nodes.len()];
+        for s in &sends {
+            nodes[s.node] = s.answers;
+        }
+        let mut led = vec![false; self.blocks.len()];
+        for block in &self.blocks {
+            for e in &block.edges {
+                led[e.to] = true;
+            }
+        }
+        let mut params: Vec<Vec<bool>> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(b, block)| vec![led[b]; block.depth])
+            .collect();
+        let is = |nodes: &[bool], params: &[Vec<bool>], b: usize, v: Option<&Value>| match v {
+            Some(Value::Param(k)) => params[b].get(*k as usize) == Some(&true),
+            Some(Value::Node(id)) => nodes[*id as usize],
+            None => false,
+        };
+        loop {
+            let mut changed = false;
+            for (p, block) in self.blocks.iter().enumerate() {
+                for e in &block.edges {
+                    for k in 0..self.blocks[e.to].depth {
+                        if params[e.to][k] && !is(&nodes, &params, p, e.slots.get(k)) {
+                            params[e.to][k] = false;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for (p, t, kept) in &flows {
+                if self.blocks[*t].scope == 0 {
+                    continue;
+                }
+                for k in 0..kept.len().min(self.blocks[*t].depth) {
+                    if params[*t][k] && !is(&nodes, &params, *p, kept.get(k)) {
+                        params[*t][k] = false;
+                        changed = true;
+                    }
+                }
+            }
+            for s in &sends {
+                if s.small
+                    && !unit.speculate
+                    && nodes[s.node]
+                    && !is(&nodes, &params, s.block, s.receiver.as_ref())
+                {
+                    nodes[s.node] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // What is taken as an object.
+        let mut made = vec![false; self.nodes.len()];
+        let mut made_params: Vec<Vec<bool>> =
+            self.blocks.iter().map(|b| vec![false; b.depth]).collect();
+        let mut work: Vec<(usize, usize)> = Vec::new();
+        let take = |made: &mut Vec<bool>,
+                    made_params: &mut Vec<Vec<bool>>,
+                    work: &mut Vec<(usize, usize)>,
+                    b: usize,
+                    v: Value| match v {
+            Value::Node(id) => made[id as usize] = true,
+            Value::Param(k) => {
+                if let Some(m) = made_params[b].get_mut(k as usize)
+                    && !*m
+                {
+                    *m = true;
+                    work.push((b, k as usize));
+                }
+            }
+        };
+        for s in &sends {
+            if s.object.0
+                && let Some(v) = s.receiver
+            {
+                take(&mut made, &mut made_params, &mut work, s.block, v);
+            }
+            if s.object.1 {
+                for &v in &s.arguments {
+                    take(&mut made, &mut made_params, &mut work, s.block, v);
+                }
+            }
+        }
+        for (b, block) in self.blocks.iter().enumerate() {
+            for node in &self.nodes[block.nodes.clone()] {
+                match node.op {
+                    Op::Indirect { vector, .. } => {
+                        take(&mut made, &mut made_params, &mut work, b, vector)
+                    }
+                    Op::Copied { closure, .. } => {
+                        take(&mut made, &mut made_params, &mut work, b, closure)
+                    }
+                    Op::Made { copied } => {
+                        if let Some(state) = &node.state {
+                            for &v in &state.slots[state.slots.len().checked_sub(copied)?..] {
+                                take(&mut made, &mut made_params, &mut work, b, v);
+                            }
+                        }
+                    }
+                    Op::SetIndirect { vector, value, .. } => {
+                        take(&mut made, &mut made_params, &mut work, b, vector);
+                        take(&mut made, &mut made_params, &mut work, b, value);
+                    }
+                    _ => {}
+                }
+            }
+            match &block.end {
+                End::Branch { state, .. } => {
+                    if let Some(&v) = state.slots.last() {
+                        take(&mut made, &mut made_params, &mut work, b, v);
+                    }
+                }
+                End::Return(Answer::Value(v))
+                | End::Home {
+                    answer: Answer::Value(v),
+                    ..
+                } => take(&mut made, &mut made_params, &mut work, b, *v),
+                _ => {}
+            }
+            // An inlined method's receiver is its frame's.
+            for &(_, edge, scope) in &block.inlined {
+                if let Some(&v) = block.edges.get(edge)?.slots.get(self.scopes[scope].bp) {
+                    take(&mut made, &mut made_params, &mut work, b, v);
+                }
+            }
+        }
+        // And whatever may be one of those.
+        while let Some((t, k)) = work.pop() {
+            for (p, block) in self.blocks.iter().enumerate() {
+                for e in block.edges.iter().filter(|e| e.to == t) {
+                    if let Some(&v) = e.slots.get(k) {
+                        take(&mut made, &mut made_params, &mut work, p, v);
+                    }
+                }
+            }
+        }
+        self.floats = nodes
+            .iter()
+            .zip(&made)
+            .map(|(&float, &made)| match (float, made) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            })
+            .collect();
+        for (block, float) in self.blocks.iter_mut().zip(params) {
+            block.float = float;
         }
         Some(())
     }
@@ -1446,6 +1785,12 @@ impl Graph {
                     }
                     Op::Indirect { vector, .. } => used(vector),
                     Op::Copied { closure, .. } => used(closure),
+                    Op::Made { copied } => {
+                        if let Some(state) = &node.state {
+                            let from = state.slots.len() - copied;
+                            state.slots[from..].iter().for_each(|&v| used(v));
+                        }
+                    }
                     Op::SetIndirect { vector, value, .. } => {
                         used(vector);
                         used(value);
