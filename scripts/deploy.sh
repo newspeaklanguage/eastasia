@@ -3,7 +3,8 @@
 # code is governed by a BSD-style license that can be found in the LICENSE file.
 # Deploying from what is running (`platform mirrors genesisImageOf...`; the
 # VM's genesis_heap): builds newspeak/EurasiaDeployProbe.ns into
-# target/deploy/base.eus with Eurasia's scripts/tool-image.py, as Eurasia's
+# target/deploy/base.eus with Eurasia's scripts/tool-image.py (its main
+# tree's, like the packager the other scripts use), as Eurasia's
 # scripts/reflection-tests.sh does, and has it write three genesis images
 # of itself on Eastasia: with sources, without them, and, without them, of
 # just the kernel. That last reaches less than the running program, so
@@ -21,7 +22,8 @@ EURASIA=${EURASIA:-$EASTASIA/../eurasia-contract}
 NEWSPEAK=${NEWSPEAK:-$EASTASIA/../newspeak}
 OUT=$EASTASIA/target/deploy
 mkdir -p "$OUT"
-NEWSPEAK=$NEWSPEAK python3 "$EURASIA/scripts/tool-image.py" "$NEWSPEAK/EurasiaDeployProbe.ns" "$OUT" > /dev/null
+TOOL_IMAGE=${TOOL_IMAGE:-$EASTASIA/../eurasia/scripts/tool-image.py} # Eurasia's own: the contract tree's looks for the packager where psoup had it
+NEWSPEAK=$NEWSPEAK python3 "$TOOL_IMAGE" "$NEWSPEAK/EurasiaDeployProbe.ns" "$OUT" > /dev/null
 cargo build -q --release -p eastasia-native
 EU=$EURASIA/target/release/eurasia
 EA=${EA:-$EASTASIA/target/release/eastasia}
