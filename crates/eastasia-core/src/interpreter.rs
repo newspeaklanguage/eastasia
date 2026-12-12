@@ -2590,10 +2590,13 @@ impl Vm {
         // what it runs for the lineages it has no case for: a new one each
         // time, so that nothing noted for code compiled before is found.
         if !numbered {
-            // A method to inline: one whose sites are not megamorphic.
-            let feedback = self.heap.codes[index].feedback.as_deref()?;
-            if feedback.epoch != self.feedback_epoch
-                || feedback.sites.iter().any(|site| site.megamorphic)
+            // A method to inline: one whose sites are not megamorphic. One
+            // with no feedback has run no send of its own, and most such
+            // have none (`isNil`, a method that answers a literal): it is
+            // inlined with no sites.
+            if let Some(feedback) = self.heap.codes[index].feedback.as_deref()
+                && (feedback.epoch != self.feedback_epoch
+                    || feedback.sites.iter().any(|site| site.megamorphic))
             {
                 return None;
             }
