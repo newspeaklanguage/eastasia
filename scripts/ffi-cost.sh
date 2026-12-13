@@ -16,7 +16,7 @@ NEWSPEAK=$(cd "$NEWSPEAK" && pwd)
 P=$NEWSPEAK # the library sources, formerly primordialsoup/newspeak
 PACKAGER=${PACKAGER:-$EASTASIA/../eurasia/scripts/packager.sh} # Eurasia's packager, on Eurasia (its stage 0); the contract tree has none
 OUT=$EASTASIA/target/ffi
-MODULES="$P/Kernel.ns $P/platform/PrimordialSoup/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns"
+MODULES="$P/Kernel.ns $P/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns"
 echo "== the Mac host alone"
 cargo run -q --release -p eastasia-mac --example ffi_cost
 echo "== end to end from Newspeak"

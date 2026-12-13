@@ -40,7 +40,7 @@ within() {
   wait "$watchdog" 2>/dev/null || true
   return "$status"
 }
-MODULES="$P/Kernel.ns $P/platform/PrimordialSoup/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns"
+MODULES="$P/Kernel.ns $P/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns"
 (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
 cargo build -q --release -p eastasia-native
 EU=$EURASIA/target/release/eurasia

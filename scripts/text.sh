@@ -40,7 +40,7 @@ within() {
   wait "$watchdog" 2>/dev/null || true
   return "$status"
 }
-MODULES="$P/Kernel.ns $P/platform/PrimordialSoup/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns"
+MODULES="$P/Kernel.ns $P/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns"
 (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
 cargo build -q --release -p eastasia-native
 EU=$EURASIA/target/release/eurasia
@@ -55,7 +55,7 @@ package() { # app, image, further modules...
 # The reflective platform, as Eurasia's IDE has it (RuntimeWithMirrors and the compiler it uses), and
 # what NewspeakColorization needs (its grammar and parsers, and psoup's graphics and text): for the
 # code editor's probes, which colorize as Browsing does.
-REFLECTIVE="$NEWSPEAK/platform/Eurasia/Mirrors.ns $NEWSPEAK/platform/Eurasia/RuntimeWithMirrors.ns $P/NewspeakASTs.ns $P/NewspeakPredictiveParsing.ns $P/IntermediatesForPrimordialSoup.ns $P/NewspeakCompilation.ns $P/NewspeakBytecodeCompilation.ns $NEWSPEAK/Newspeak2V5BytecodeCompilation.ns $P/MetadataParsing.ns"
+REFLECTIVE="$NEWSPEAK/platform/Eurasia/Mirrors.ns $NEWSPEAK/platform/Eurasia/RuntimeWithMirrors.ns $P/NewspeakASTs.ns $P/NewspeakPredictiveParsing.ns $P/Intermediates.ns $P/NewspeakCompilation.ns $P/NewspeakBytecodeCompilation.ns $NEWSPEAK/Newspeak2V5BytecodeCompilation.ns $P/MetadataParsing.ns"
 COLORIZING="$NEWSPEAK/CombinatorialParsing.ns $NEWSPEAK/NewspeakGrammar.ns $NEWSPEAK/NewspeakColorization.ns $NEWSPEAK/GraphicsForHTML5.ns $NEWSPEAK/TextModule.ns"
 
 # Native text editing (NATIVE_TEXT_EDITING_DESIGN_2026-12-03.md in newspeak): each step's probes,

@@ -19,7 +19,7 @@ OUT=$EASTASIA/target/awfy
 mkdir -p "$OUT"
 
 echo "== packaging and genesis"
-MODULES="$P/Kernel.ns $P/platform/PrimordialSoup/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns $B/Som.ns"
+MODULES="$P/Kernel.ns $P/Collections.ns $NEWSPEAK/platform/Eurasia/Actors.ns $NEWSPEAK/platform/Eurasia/Runtime.ns $B/Som.ns"
 for b in Bounce CD DeltaBlue DeltaBlueTon80 Havlak Json List Mandelbrot NBody Permute Queens Richards RichardsTon80 Sieve Storage Towers; do
   MODULES="$MODULES $B/$b.ns"
 done

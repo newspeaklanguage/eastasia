@@ -18,7 +18,7 @@ mkdir -p "$OUT" "$EASTASIA/target/ffi"
 (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
 cargo build -q --release -p eastasia-native
 (cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
-  "$NEWSPEAK/EastasiaTodoMVCApp.ns" "$P/Kernel.ns" "$P/platform/PrimordialSoup/Collections.ns" \
+  "$NEWSPEAK/EastasiaTodoMVCApp.ns" "$P/Kernel.ns" "$P/Collections.ns" \
   "$NEWSPEAK/platform/Eurasia/Actors.ns" "$NEWSPEAK/platform/Eurasia/Runtime.ns" \
   "$NEWSPEAK/SceneTree.ns" "$NEWSPEAK/SceneLayout.ns" "$NEWSPEAK/SceneTreeCoreGraphics.ns" \
   "$NEWSPEAK/TextLayout.ns" "$NEWSPEAK/TextEditing.ns" "$NEWSPEAK/HopscotchForScenes.ns" "$NEWSPEAK/TodoMVC.ns" "$OUT/todomvc-genesis.eus" > "$OUT/todomvc-package.log")

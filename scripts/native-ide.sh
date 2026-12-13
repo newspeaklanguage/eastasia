@@ -82,7 +82,7 @@ probe() { # app, image, label, and a module more the app takes after NativeHost 
   (cd "$EURASIA" && cargo build -q --release -p eurasia-native)
   cargo build -q --release -p eastasia-native
   (cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" \
-    kernel/natives.tsv "$NEWSPEAK/$1" "$P/Kernel.ns" "$P/platform/PrimordialSoup/Collections.ns" \
+    kernel/natives.tsv "$NEWSPEAK/$1" "$P/Kernel.ns" "$P/Collections.ns" \
     "$NEWSPEAK/platform/Eurasia/Actors.ns" "$NEWSPEAK/platform/Eurasia/Runtime.ns" "$NEWSPEAK/platform/Eurasia/NativeHost.ns" \
     ${4:+"$NEWSPEAK/$4"} "$OUT/$2-genesis.eus" > "$OUT/$2-package.log")
   (cd "$OUT" && "$EURASIA/target/release/eurasia" "$2-genesis.eus" "$2.eus")
