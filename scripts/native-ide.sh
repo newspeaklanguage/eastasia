@@ -45,7 +45,6 @@ cd "$(dirname "$0")/.."
 EASTASIA=$(pwd)
 EURASIA=$(cd "${EURASIA:-$EASTASIA/../eurasia}" && pwd)
 NEWSPEAK=$(cd "${NEWSPEAK:-$EASTASIA/../newspeak}" && pwd)
-PRIMORDIALSOUP=${PRIMORDIALSOUP:-$EASTASIA/../primordialsoup} # only named to the build tool, which no longer reads it
 # Where the IDE finds its images (HopscotchForScenes imageDirectories): the newspeak checkout holds their files.
 export NEWSPEAK_IMAGES="${NEWSPEAK_IMAGES:-$NEWSPEAK}"
 # Where documents not yet loaded are read from (NativeHost FolderFetcher), with no network natively: web/docs beside the checkout.
@@ -135,7 +134,7 @@ NSEOF
 echo "== packaging (native-ide)"
 rm -f "$OUT/native-ide.genesis.eus"
 (cd "$EURASIA" && EURASIA_JIT=1 node web/run-node.mjs "$WASM" "$STAGE/base.eus" \
-  "$NEWSPEAK" "$PRIMORDIALSOUP" "$EURASIA" "$OUT/BuildInfo.ns" "$OUT" native-ide) | tee "$OUT/build.log"
+  "$NEWSPEAK" "$EURASIA" "$OUT/BuildInfo.ns" "$OUT" native-ide) | tee "$OUT/build.log"
 [ -f "$OUT/native-ide.genesis.eus" ] || { echo "nothing was packaged; see $OUT/build.log"; exit 1; }
 echo "== genesis"
 mkdir -p "$OUT/native-ide"
