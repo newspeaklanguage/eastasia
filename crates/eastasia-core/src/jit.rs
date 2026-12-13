@@ -2440,6 +2440,19 @@ impl<'a, 'u> Emitter<'a, 'u> {
             // interpreter runs the instruction.
             let mut args: Vec<ir::BlockArg> = Vec::new();
             let mut refuse = None;
+            // A block inside a run: the clock must allow what the run's
+            // first send would have seen that it allows.
+            if block.promise > 0 {
+                let other = *refuse.get_or_insert_with(|| self.b.create_block());
+                let allowance = self.reg(REGS_ALLOWANCE);
+                let owed = self.b.use_var(self.owed);
+                let with = self.b.ins().iadd_imm_s(owed, i64::from(block.promise));
+                let may = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, allowance, with);
+                self.guard(may, other);
+            }
             for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
                 let v = self.load_slot(k);
                 args.push(v.into());
@@ -2471,6 +2484,19 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.b.switch_to_block(stub);
             let mut args: Vec<ir::BlockArg> = Vec::new();
             let mut refuse = None;
+            // A block inside a run: the clock must allow what the run's
+            // first send would have seen that it allows.
+            if block.promise > 0 {
+                let other = *refuse.get_or_insert_with(|| self.b.create_block());
+                let allowance = self.reg(REGS_ALLOWANCE);
+                let owed = self.b.use_var(self.owed);
+                let with = self.b.ins().iadd_imm_s(owed, i64::from(block.promise));
+                let may = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, allowance, with);
+                self.guard(may, other);
+            }
             for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
                 let v = self.load_slot(k);
                 args.push(v.into());
@@ -3949,6 +3975,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     return self.answer(key);
                 }
                 let raw = self.receiver_number(key);
+                self.count_unmade(0, slow)?;
                 self.b.ins().jump(send.done, &[key.into(), raw.into()]);
                 Some(())
             }
@@ -4161,7 +4188,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.guard(first, slow);
                 let kept = self.graph.floats[send.node] == 1;
                 if kept {
-                    self.count_unmade(2, slow);
+                    self.count_unmade(2, slow)?;
                 } else {
                     let bytes = self.b.ins().iconst(I64, 2 * 24);
                     self.reserve(bytes, 2, slow);
@@ -4533,20 +4560,35 @@ impl<'a, 'u> Emitter<'a, 'u> {
         Some(self.number(other, slow))
     }
 
-    /// Counts the allocations of `n` Floats that are not made, if the
-    /// clock allows as many; else to `slow`, nothing counted. They are
-    /// counted in a register: the VM's clock has them when it is next
-    /// looked at ([`Emitter::tally`]).
-    fn count_unmade(&mut self, n: i64, slow: ir::Block) {
-        let allowance = self.reg(REGS_ALLOWANCE);
+    /// Counts the allocations of `n` Floats that the send being
+    /// generated does not make (none, if it answers a Float it was
+    /// given), if the clock allows them and those the rest of its run
+    /// may count ([`Graph::runs`]); else to `slow`, nothing counted. A
+    /// send that is not its run's first does not look: the first did.
+    /// They are counted in a register: the VM's clock has them when it
+    /// is next looked at ([`Emitter::tally`]).
+    fn count_unmade(&mut self, n: i64, slow: ir::Block) -> Option<()> {
+        debug_assert!(n <= i64::from(crate::graph::RUN_COUNTS));
+        let node = self.send?.node;
         let owed = self.b.use_var(self.owed);
-        let more = self.b.ins().iadd_imm_s(owed, n);
-        let may = self
-            .b
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, allowance, more);
-        self.guard(may, slow);
-        self.b.def_var(self.owed, more);
+        if !self.graph.covered[node] {
+            let all = n + i64::from(self.graph.ahead[node]);
+            if all == 0 {
+                return Some(());
+            }
+            let allowance = self.reg(REGS_ALLOWANCE);
+            let with = self.b.ins().iadd_imm_s(owed, all);
+            let may = self
+                .b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, allowance, with);
+            self.guard(may, slow);
+        }
+        if n != 0 {
+            let more = self.b.ins().iadd_imm_s(owed, n);
+            self.b.def_var(self.owed, more);
+        }
+        Some(())
     }
 
     /// Puts on the VM's clock the allocations counted in a register
@@ -4580,9 +4622,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 self.answer(fresh)
             }
             1 => {
-                let first = self.reg(REGS_FLOAT_HEADER);
-                self.guard(first, slow);
-                self.count_unmade(1, slow);
+                self.count_unmade(1, slow)?;
                 let zero = self.b.ins().iconst(I64, 0);
                 self.b.ins().jump(send.done, &[zero.into(), v.into()]);
                 Some(())
