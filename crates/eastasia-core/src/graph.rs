@@ -209,6 +209,11 @@ pub enum Answer {
     Value(Value),
 }
 
+/// A way into a block: from which, the block, what its slots are in the
+/// other's terms, and the slot a closure was just made in, with the scope
+/// and instruction that made it.
+type Way = (usize, usize, Vec<Value>, Option<(usize, (usize, usize))>);
+
 /// How a block ends. Blocks are named by their index.
 #[derive(Clone, Debug)]
 pub enum End {
@@ -312,6 +317,15 @@ pub struct Block {
     /// as a number ([`Graph::floats`]): the number, and beside it the
     /// Float itself if there is one yet, else 0.
     pub float: Vec<bool>,
+    /// For each slot on entry: whether the block takes it as a closure
+    /// counted and not made ([`Graph::lazy`]), and then how many values
+    /// the closure holds: the closure itself if there is one yet, else
+    /// 0, and beside it those values.
+    pub virt: Vec<Option<u8>>,
+    /// Whether the block is not entered from the frame: it takes a
+    /// closure not made that is kept around a loop, as its values, which
+    /// are then the same wherever they are used ([`Graph::lazies`]).
+    pub shut: bool,
     /// For a block whose send is covered ([`Graph::covered`]): how many
     /// allocations the clock must allow where the block is entered from
     /// the frame, the run's first send not having looked; else 0.
@@ -348,6 +362,11 @@ pub struct Scope {
     pub home: usize,
     /// How many methods deep it is inlined: 0 for the method compiled.
     pub level: usize,
+    /// How deep it counts as inlined ([`MAX_LEVELS`]): its level, less
+    /// the methods no longer than [`TINY`] and the bodies of the
+    /// closures they call. Such a method (`and:`, `or:`) is control
+    /// flow: the closure's body is the caller's own code.
+    weight: usize,
     /// The slot that is the method's first local.
     pub base: usize,
     /// The slot that holds its receiver, where its answer goes.
@@ -386,6 +405,14 @@ pub struct Graph {
     /// Float is made where the number is computed, because something
     /// takes it as an object ([`Graph::kinds`]).
     pub floats: Vec<u8>,
+    /// For each node: whether it is a closure that is counted where the
+    /// interpreter makes it and made only where the code leaves with it
+    /// ([`Graph::lazies`]).
+    pub lazy: Vec<bool>,
+    /// Whether a closure an inlined method makes is a value
+    /// ([`Op::Made`]), not made on its frame ([`End::Closure`]): tried
+    /// first, and kept if every such closure need not be made.
+    inner: bool,
     /// For each node: whether it is a send in a run of sends that each
     /// answer a number, and not the run's first: the first has seen that
     /// the allocation clock allows them all ([`Graph::runs`]).
@@ -409,8 +436,19 @@ const MAX_INLINE_CALLS: usize = 2;
 /// with three, DeltaBlue was 11% slower than with four.)
 const MAX_LEVELS: usize = 4;
 
-/// The most methods inlined into one.
+/// The most methods inlined into one, not counting those that do not
+/// count for [`MAX_LEVELS`] ([`Scope::weight`]).
 const MAX_INLINES: usize = 32;
+/// The most methods and bodies inlined into one, whatever they are.
+const MAX_SCOPES: usize = 160;
+/// How deep methods and bodies are inlined, whatever they are.
+const MAX_DEPTH: usize = 12;
+/// The longest method that is inlined into itself, in bytes of code: a
+/// method that only calls its argument (`and:`, `or:`), which a closure
+/// it is given may send in turn. [`MAX_LEVELS`] ends it.
+const TINY: usize = 8;
+/// The most values a closure that is not made holds ([`Graph::lazy`]).
+pub const MAX_HELD: usize = 4;
 /// The most sends in a run whose first looks at the allocation clock for
 /// them all ([`Graph::runs`]).
 const MAX_RUN: usize = 16;
@@ -557,6 +595,20 @@ impl Graph {
     /// depths given ([`crate::jit`]'s `depths`); `None` if the bytecode is
     /// not what the compiler takes.
     pub(crate) fn build(u: &Unit, depth: &[u16]) -> Option<Graph> {
+        if let Some(g) = Self::build_with(u, depth, true)
+            && g.blocks.iter().all(|b| {
+                b.scope == 0
+                    || b.nodes
+                        .clone()
+                        .all(|id| !matches!(g.nodes[id].op, Op::Made { .. }) || g.lazy[id])
+            })
+        {
+            return Some(g);
+        }
+        Self::build_with(u, depth, false)
+    }
+
+    fn build_with(u: &Unit, depth: &[u16], inner: bool) -> Option<Graph> {
         let n = u.bytes.len();
         let (leader, warm) = leaders(u, depth)?;
         let mut at = vec![None; n];
@@ -576,6 +628,7 @@ impl Graph {
                 parent: 0,
                 home: 0,
                 level: 0,
+                weight: 0,
                 base: 0,
                 bp: 0,
                 args: 0,
@@ -586,6 +639,8 @@ impl Graph {
             warm,
             deepest: 0,
             floats: Vec::new(),
+            lazy: Vec::new(),
+            inner,
             covered: Vec::new(),
             ahead: Vec::new(),
         };
@@ -600,7 +655,7 @@ impl Graph {
         // candidates in turn.
         g.closures(u, &mut candidates);
         while let Some(c) = candidates.pop_front() {
-            if g.scopes.len() > MAX_INLINES {
+            if g.weighty() > MAX_INLINES || g.scopes.len() > MAX_SCOPES {
                 break;
             }
             if let Some(more) = g.inline(u, c) {
@@ -611,6 +666,7 @@ impl Graph {
         g.clean();
         g.live();
         g.kinds(u)?;
+        g.lazies(u)?;
         Some(g)
     }
 
@@ -644,6 +700,15 @@ impl Graph {
         self.chain(scope)
             .iter()
             .any(|&s| self.scopes[s].inline == Some(inline))
+    }
+
+    /// How many of the scopes count for [`MAX_INLINES`].
+    fn weighty(&self) -> usize {
+        self.scopes
+            .iter()
+            .filter(|s| s.weight != self.scopes[s.parent].weight)
+            .count()
+            + 1
     }
 
     fn node(&mut self, op: Op, state: Option<State>) -> Value {
@@ -730,6 +795,15 @@ impl Graph {
                 Some((maker, _)) => self.scopes[maker].home,
             },
             level: self.scopes[parent].level + 1,
+            weight: self.scopes[parent].weight
+                + usize::from(match c.closure {
+                    None => u.bytes.len() > TINY,
+                    // Called by a method that counts.
+                    Some(_) => {
+                        self.scopes[parent].weight != self.scopes[self.scopes[parent].parent].weight
+                            || parent == 0
+                    }
+                }),
             base,
             bp,
             args,
@@ -796,14 +870,19 @@ impl Graph {
             .iter()
             .filter_map(|b| match &b.end {
                 End::Closure { state, .. } => Some(state.ip + 4),
-                _ => None,
+                _ => b.nodes.clone().last().and_then(|id| {
+                    match (self.nodes[id].op, &self.nodes[id].state) {
+                        (Op::Made { .. }, Some(state)) => Some(state.ip + 4),
+                        _ => None,
+                    }
+                }),
             })
             .collect();
         if looped || !made.is_empty() {
             let mut queue: std::collections::VecDeque<Candidate> = found.drain(..).collect();
             self.closures(unit, &mut queue);
             while let Some(next) = queue.pop_front() {
-                if self.scopes.len() > MAX_INLINES {
+                if self.weighty() > MAX_INLINES || self.scopes.len() > MAX_SCOPES {
                     break;
                 }
                 if let Some(more) = self.inline(unit, next) {
@@ -857,7 +936,7 @@ impl Graph {
         let (base, bp, args, after, parent, level, closure, home) = {
             let s = &self.scopes[scope];
             (
-                s.base, s.bp, s.args, s.next, s.parent, s.level, s.closure, s.home,
+                s.base, s.bp, s.args, s.next, s.parent, s.weight, s.closure, s.home,
             )
         };
         let inlined = scope != 0;
@@ -926,14 +1005,15 @@ impl Graph {
                     // operands: the receiver, if it is the frame's, and
                     // nil for its locals.
                     let mut wanted = Vec::new();
-                    if level < MAX_LEVELS {
+                    if level < MAX_LEVELS && self.scopes[scope].level < MAX_DEPTH {
                         for (case, c) in s.cases.iter().enumerate() {
                             if let Action::Call { code, locals } = c.action
                                 && c.path.is_none()
                                 && let Some(inline) = u.inlines.iter().position(|i| i.code == code)
                                 && u.inlines[inline].args == s.args
                                 && u.inlines[inline].local_count == locals
-                                && !self.within(scope, inline)
+                                && (!self.within(scope, inline)
+                                    || u.callee(inline).is_some_and(|c| c.bytes.len() <= TINY))
                             {
                                 wanted.push((case, inline));
                             }
@@ -1075,7 +1155,7 @@ impl Graph {
                             state: before,
                         };
                     }
-                    op::PUSH_CLOSURE if inlined => {
+                    op::PUSH_CLOSURE if inlined && !self.inner => {
                         let Flow::Closure { copied, after } = flow else {
                             return None;
                         };
@@ -1094,10 +1174,15 @@ impl Graph {
                         let Flow::Closure { copied, after } = flow else {
                             return None;
                         };
+                        if d < copied {
+                            return None;
+                        }
                         let v = self.node(Op::Made { copied }, Some(state(&slots)));
                         slots.truncate(slots.len() - copied);
                         slots.push(v);
-                        self.out[ip] = true;
+                        if !inlined {
+                            self.out[ip] = true;
+                        }
                         let to = self.block_at(scope, after)?;
                         edges.push(Edge { to, slots });
                         break End::Jump(to);
@@ -1247,6 +1332,8 @@ impl Graph {
             clean: vec![true; entry],
             known: vec![None; entry],
             float: vec![false; entry],
+            virt: vec![None; entry],
+            shut: false,
             promise: 0,
             seen: false,
         })
@@ -1287,23 +1374,9 @@ impl Graph {
         }
     }
 
-    /// Finds, for each block, the slots that hold a closure made by a
-    /// known instruction of the method compiled ([`Block::known`]): what
-    /// is true of the frame at that point whoever ran it there, since
-    /// every way the bytecode comes to a block is followed. A block's
-    /// slots are what an edge gives it, or what the frame holds after an
-    /// instruction that happened there, which changes no slot below its
-    /// operands.
-    fn known(&mut self, unit: &Unit) -> Option<()> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum K {
-            Unset,
-            Known((usize, usize)),
-            Unknown,
-        }
-        // The ways into a block: from which, what its slots are in the
-        // other's terms, and the slot a closure was just made in.
-        type Way = (usize, usize, Vec<Value>, Option<(usize, (usize, usize))>);
+    /// The ways into a block: from which, what its slots are in the
+    /// other's terms, and the slot a closure was just made in.
+    fn flows(&self, unit: &Unit) -> Option<Vec<Way>> {
         let mut flows: Vec<Way> = Vec::new();
         for (p, b) in self.blocks.iter().enumerate() {
             // A closure made from values is in the slot its edge gives.
@@ -1352,6 +1425,24 @@ impl Graph {
                 flows.push((p, t, state.slots[..keep].to_vec(), made));
             }
         }
+        Some(flows)
+    }
+
+    /// Finds, for each block, the slots that hold a closure made by a
+    /// known instruction of the method compiled ([`Block::known`]): what
+    /// is true of the frame at that point whoever ran it there, since
+    /// every way the bytecode comes to a block is followed. A block's
+    /// slots are what an edge gives it, or what the frame holds after an
+    /// instruction that happened there, which changes no slot below its
+    /// operands.
+    fn known(&mut self, unit: &Unit) -> Option<()> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum K {
+            Unset,
+            Known((usize, usize)),
+            Unknown,
+        }
+        let flows = self.flows(unit)?;
         let mut known: Vec<Vec<K>> = self
             .blocks
             .iter()
@@ -1410,6 +1501,240 @@ impl Graph {
                 .collect();
         }
         Some(())
+    }
+
+    /// How many values `v` holds, in block `b`, if it is a closure
+    /// counted and not made ([`Graph::lazy`]).
+    pub fn virt(&self, b: usize, v: Value) -> Option<usize> {
+        match v {
+            Value::Param(k) => self.blocks[b]
+                .virt
+                .get(k as usize)
+                .copied()?
+                .map(usize::from),
+            Value::Node(id) => match self.nodes[id as usize].op {
+                Op::Made { copied } if self.lazy[id as usize] => Some(copied),
+                _ => None,
+            },
+        }
+    }
+
+    /// The scope and instruction that made `v`, in block `b`, if it is
+    /// a closure counted and not made.
+    pub fn maker(&self, b: usize, v: Value) -> Option<(usize, usize)> {
+        self.virt(b, v)?;
+        match v {
+            Value::Param(k) => *self.blocks[b].known.get(k as usize)?,
+            Value::Node(id) => {
+                let block = self
+                    .blocks
+                    .iter()
+                    .find(|x| x.nodes.contains(&(id as usize)))?;
+                Some((block.scope, self.nodes[id as usize].state.as_ref()?.ip))
+            }
+        }
+    }
+
+    /// Decides which closures are not made ([`Graph::lazy`]): those
+    /// whose body is inlined wherever they are called, and that nothing
+    /// else takes as an object. Such a closure is passed along as the
+    /// values it holds; where the code leaves with it in a slot, it is
+    /// made then ([`crate::jit::MakeClosure`]), its allocation counted
+    /// where the interpreter makes it.
+    ///
+    /// The closure made by an instruction qualifies if:
+    /// - it holds at most [`MAX_HELD`] values;
+    /// - wherever it goes, the slot is known to hold it
+    ///   ([`Block::known`]), and the slots of a block that hold it hold
+    ///   the same closure, whichever way the block is entered;
+    /// - it is an operand only of sends whose every case is inlined: as
+    ///   the receiver, of a send that calls it, its body inlined; and it
+    ///   is in no slot when a send calls a method or the helper runs an
+    ///   instruction (it would be made there every time, by the runtime);
+    /// - it is not answered, stored or held by another closure.
+    fn lazies(&mut self, unit: &Unit) -> Option<()> {
+        self.lazy = vec![false; self.nodes.len()];
+        self.known(unit)?;
+        let flows = self.flows(unit)?;
+        let makers: Vec<(usize, (usize, usize), usize)> = self
+            .blocks
+            .iter()
+            .filter_map(|b| {
+                let id = b.nodes.clone().last()?;
+                match (self.nodes[id].op, &self.nodes[id].state) {
+                    (Op::Made { copied }, Some(state)) => Some((id, (b.scope, state.ip), copied)),
+                    _ => None,
+                }
+            })
+            .collect();
+        for (id, key, copied) in makers {
+            if copied <= MAX_HELD && self.lazy_one(unit, &flows, id, key) == Some(true) {
+                self.lazy[id] = true;
+                // Kept around a loop: in a slot of a block that an edge
+                // comes back to. The code that leaves with it there goes
+                // on interpreted; a closure made and called within one
+                // turn is taken from the frame again where the code
+                // comes back, since leaving is not so rare there.
+                let holds = |b: &Block| (0..b.depth).any(|k| b.known[k] == Some(key) && b.live[k]);
+                let around = self.blocks.iter().enumerate().any(|(p, b)| {
+                    b.edges
+                        .iter()
+                        .any(|e| holds(&self.blocks[e.to]) && self.reaches(e.to, p))
+                });
+                for b in &mut self.blocks {
+                    for k in 0..b.depth {
+                        if b.known[k] == Some(key) {
+                            b.virt[k] = Some(copied as u8);
+                            b.shut |= around && b.live[k];
+                        }
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Whether the edges lead from block `from` to block `to`.
+    fn reaches(&self, from: usize, to: usize) -> bool {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut work = vec![from];
+        while let Some(b) = work.pop() {
+            if b == to {
+                return true;
+            }
+            if !core::mem::replace(&mut seen[b], true) {
+                work.extend(self.blocks[b].edges.iter().map(|e| e.to));
+            }
+        }
+        false
+    }
+
+    /// Whether the closure node `id` makes, by the instruction `key`,
+    /// need not be made ([`Graph::lazies`]).
+    fn lazy_one(&self, unit: &Unit, flows: &[Way], id: usize, key: (usize, usize)) -> Option<bool> {
+        let is = |b: usize, v: Value| match v {
+            Value::Node(n) => n as usize == id,
+            Value::Param(k) => self.blocks[b].known.get(k as usize) == Some(&Some(key)),
+        };
+        // The slots of a block that hold it hold the same closure.
+        for (p, t, slots, made) in flows {
+            let to = &self.blocks[*t];
+            let mut from: Option<Option<Value>> = None;
+            for k in 0..to.depth {
+                if to.known[k] != Some(key) || !to.live[k] {
+                    continue;
+                }
+                // Made on the way, or what the block before had.
+                let source = match made {
+                    Some((at, _)) if *at == k => None,
+                    _ => Some(*slots.get(k)?),
+                };
+                if let Some(v) = source
+                    && !is(*p, v)
+                {
+                    return Some(false);
+                }
+                match (from, source) {
+                    (None, _) => from = Some(source),
+                    (Some(Some(Value::Param(_))), Some(Value::Param(_))) => {}
+                    (Some(a), b) if a == b && b.is_some() => {}
+                    _ => return Some(false),
+                }
+            }
+        }
+        for (index, b) in self.blocks.iter().enumerate() {
+            let u = self.unit_of(unit, b.scope)?;
+            let held = |state: &State| state.slots.iter().any(|&v| is(index, v));
+            for n in b.nodes.clone() {
+                let node = &self.nodes[n];
+                match node.op {
+                    Op::Small { x, y, .. } if is(index, x) || is(index, y) => return Some(false),
+                    Op::Indirect { vector, .. } if is(index, vector) => return Some(false),
+                    Op::SetIndirect { vector, value, .. }
+                        if is(index, vector) || is(index, value) =>
+                    {
+                        return Some(false);
+                    }
+                    Op::Made { copied } if n != id => {
+                        let state = node.state.as_ref()?;
+                        let d = state.slots.len();
+                        if state.slots[d.checked_sub(copied)?..]
+                            .iter()
+                            .any(|&v| is(index, v))
+                        {
+                            return Some(false);
+                        }
+                    }
+                    Op::Send { site, taken } => {
+                        let state = node.state.as_ref()?;
+                        if !held(state) {
+                            continue;
+                        }
+                        let s = u.sites.get(site)?;
+                        let d = state.slots.len();
+                        let operands = &state.slots[d.checked_sub(taken)?..];
+                        let inlined = |k: usize| b.inlined.iter().any(|i| i.0 == k);
+                        let all =
+                            s.mega == 0 && !s.cases.is_empty() && (0..s.cases.len()).all(inlined);
+                        if operands.iter().any(|&v| is(index, v)) {
+                            if !all {
+                                return Some(false);
+                            }
+                            // The receiver: of a send that calls it.
+                            if s.ordinary && is(index, operands[0]) {
+                                let body =
+                                    b.inlined.iter().all(|i| self.scopes[i.2].closure.is_some());
+                                if s.cases.len() != 1
+                                    || s.cases[0].action != Action::Value
+                                    || !body
+                                    || operands[1..].iter().any(|&v| is(index, v))
+                                {
+                                    return Some(false);
+                                }
+                            } else if b.inlined.iter().any(|i| self.scopes[i.2].closure.is_some()) {
+                                return Some(false);
+                            }
+                        } else if !all
+                            && (s.mega != 0
+                                || s.cases.is_empty()
+                                || s.cases
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(k, c)| c.action.on_frame() && !inlined(k)))
+                        {
+                            return Some(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let escapes = match &b.end {
+                End::Return(Answer::Value(v)) => is(index, *v),
+                End::Home { answer, state } => {
+                    matches!(answer, Answer::Value(v) if is(index, *v)) || held(state)
+                }
+                End::Out { state, .. } | End::Closure { state, .. } => held(state),
+                End::Branch { state, .. } => state.slots.last().is_some_and(|&v| is(index, v)),
+                _ => false,
+            };
+            if escapes {
+                return Some(false);
+            }
+            for e in &b.edges {
+                let to = &self.blocks[e.to];
+                // Not out of the method that made it.
+                let out = key.0 != 0 && to.scope != key.0 && !self.chain(to.scope).contains(&key.0);
+                for (k, &v) in e.slots.iter().enumerate() {
+                    if is(index, v) && to.live.get(k) == Some(&true) && out {
+                        return Some(false);
+                    }
+                    if is(index, v) && to.live.get(k) == Some(&true) && to.known[k] != Some(key) {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        Some(true)
     }
 
     /// Whether `v`, in block `b`, is a Float kept as a number.
@@ -1791,7 +2116,7 @@ impl Graph {
             let scope = &self.scopes[block.scope];
             // One level deeper than methods go: a closure's body is where
             // the work of a loop is.
-            if scope.level > MAX_LEVELS {
+            if scope.weight > MAX_LEVELS || scope.level >= MAX_DEPTH {
                 continue;
             }
             let Some(u) = self.unit_of(unit, block.scope) else {

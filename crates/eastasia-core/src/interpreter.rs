@@ -92,6 +92,19 @@ extern "C" fn jit_trap(
     let expected = (index >> 32).checked_sub(1).unwrap_or(u64::MAX);
     // SAFETY: as in `jit_step`.
     let vm = unsafe { &mut *(*regs).vm.cast::<Vm>() };
+    // A frame whose activation was counted and not made gets it now
+    // (bit 16 + k of `written`).
+    for k in 0..chain.len() {
+        if written >> (16 + k) & 1 != 0 {
+            // SAFETY: the frames just pushed, the last of which is on top.
+            unsafe {
+                let frame = (*regs)
+                    .frame
+                    .offset(-((chain.len() - 1 - k) as isize) * fl.size as isize);
+                vm.jit_make_closure(frame, 0, core::ptr::null());
+            }
+        }
+    }
     let status = vm.jit_trap(
         ip as usize,
         (depths & LOW) as usize,
@@ -146,6 +159,19 @@ extern "C" fn jit_make_float(regs: *mut crate::jit::Regs, bits: u64) -> u64 {
     // SAFETY: as in `jit_step`.
     let vm = unsafe { &mut *(*regs).vm.cast::<Vm>() };
     vm.jit_make_float(bits)
+}
+
+/// [`crate::jit::MakeClosure`].
+extern "C" fn jit_make_closure(
+    regs: *mut crate::jit::Regs,
+    frame: *mut u8,
+    shape: u64,
+    held: *const u64,
+) -> u64 {
+    // SAFETY: as in `jit_step`.
+    let vm = unsafe { &mut *(*regs).vm.cast::<Vm>() };
+    // SAFETY: compiled code's call: a frame it wrote, and the values.
+    unsafe { vm.jit_make_closure(frame, shape, held) }
 }
 
 /// What compiled code calls when an arithmetic send it compiled for
@@ -2900,6 +2926,7 @@ impl Vm {
             invoke: jit_invoke,
             learn: jit_learn,
             make_float: jit_make_float,
+            make_closure: jit_make_closure,
             not_float: jit_not_float,
             speculate: !self.heap.codes[index].plain,
             epoch: self.jit_epoch << 32 | slot as u64,
@@ -3051,19 +3078,79 @@ impl Vm {
             crate::object::Body::Float(f),
         );
         if open {
-            let space = Space::Actor(self.current as u32);
-            let (at, end) = self.heap.nursery_window(space);
-            let allowance = self
-                .safepoint_at
-                .saturating_sub(self.heap.allocation_counter().saturating_add(1));
-            let r = &mut *self.jit_regs;
-            r.alloc = at as *mut u64;
-            r.alloc_limit = end as *mut u64;
-            r.allowance = allowance;
-            r.elided = 0;
-            self.jit_window = Some((space, allowance));
+            self.jit_open_again(Space::Actor(self.current as u32));
         }
         v.to_bits()
+    }
+
+    /// [`crate::jit::MakeClosure`]: the activation of the frame at
+    /// `frame`, made if the frame has none, and the closure of `shape`
+    /// it makes, holding the values at `held`. Their allocations are not
+    /// counted (compiled code counted them where the interpreter makes
+    /// them), and nothing is collected or moved.
+    ///
+    /// # Safety
+    ///
+    /// `frame` is a frame compiled code wrote, on the stack of frames or
+    /// just above it; `held` has the values the shape says.
+    unsafe fn jit_make_closure(&mut self, frame: *mut u8, shape: u64, held: *const u64) -> u64 {
+        let open = self.jit_window.is_some();
+        self.jit_take_window();
+        let space = Space::Actor(self.current as u32);
+        // SAFETY: the caller's condition.
+        let f = unsafe { &mut *frame.cast::<Frame>() };
+        let defining = match f.activation.get() {
+            Some(a) => a,
+            None => {
+                let nil = self.nil();
+                let class = self.roles.get(Role::ActivationClass);
+                let a = self.heap.allocate_live_activation(
+                    class,
+                    space,
+                    f.serial,
+                    f.method,
+                    f.receiver,
+                    f.closure.get().unwrap_or(nil),
+                );
+                self.heap.uncount();
+                f.activation = Some(a).into();
+                a
+            }
+        };
+        let made = if shape == 0 {
+            defining
+        } else {
+            let (start, arity) = (shape as u32, (shape >> 32 & 0xff) as u32);
+            let copied: Vec<Value> = (0..(shape >> 40 & 0xff) as usize)
+                // SAFETY: the caller's condition.
+                .map(|k| Value::from_bits(unsafe { held.add(k).read() }))
+                .collect();
+            let class = self.roles.get(Role::ClosureClass);
+            let c = self
+                .heap
+                .allocate_closure(class, space, defining, start, arity, &copied);
+            self.heap.uncount();
+            c
+        };
+        if open {
+            self.jit_open_again(space);
+        }
+        made.to_bits()
+    }
+
+    /// Gives compiled code its window again after the runtime allocated
+    /// for it, the clock where it was.
+    fn jit_open_again(&mut self, space: Space) {
+        let (at, end) = self.heap.nursery_window(space);
+        let allowance = self
+            .safepoint_at
+            .saturating_sub(self.heap.allocation_counter().saturating_add(1));
+        let r = &mut *self.jit_regs;
+        r.alloc = at as *mut u64;
+        r.alloc_limit = end as *mut u64;
+        r.allowance = allowance;
+        r.elided = 0;
+        self.jit_window = Some((space, allowance));
     }
 
     /// Takes over the objects compiled code allocated by itself since

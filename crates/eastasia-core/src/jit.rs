@@ -595,6 +595,16 @@ pub type Learn = extern "C" fn(*mut Regs, u64) -> u64;
 /// computed: this one is not counted, and nothing is collected.
 pub type MakeFloat = extern "C" fn(*mut Regs, u64) -> u64;
 
+/// What compiled code calls to make a closure it counted and did not
+/// make ([`Graph::lazy`]), where it leaves with one: `(regs, the frame
+/// whose activation makes it, its shape, where the values it holds
+/// are)`. The shape: the instruction its body starts at, above it its
+/// argument count (bit 32) and how many values it holds (bit 40); or 0,
+/// for no closure. The frame gets its activation first if it has none.
+/// Answers the closure (the activation, for no closure). Nothing is
+/// counted, and nothing is collected.
+pub type MakeClosure = extern "C" fn(*mut Regs, *mut u8, u64, *const u64) -> u64;
+
 /// A compiled function: `(regs, entry instruction)`.
 pub type Entry = extern "C" fn(*mut Regs, u64) -> u64;
 
@@ -1034,6 +1044,8 @@ pub struct Unit<'a> {
     pub learn: Learn,
     /// See [`MakeFloat`].
     pub make_float: MakeFloat,
+    /// See [`MakeClosure`].
+    pub make_closure: MakeClosure,
     /// What the code calls when an arithmetic send compiled for Floats
     /// alone meets two SmallIntegers: `(regs, the code's index)`.
     pub not_float: MakeFloat,
@@ -1565,6 +1577,30 @@ struct Emitter<'a, 'u> {
     raws: Vec<Option<ir::Value>>,
     /// Likewise for the parameters of the block being generated.
     raw_params: Vec<Option<ir::Value>>,
+    /// For each node that is a closure not made ([`Graph::lazy`]): the
+    /// values it holds.
+    parts: Vec<Option<Vec<ir::Value>>>,
+    /// Likewise for the parameters of the block being generated.
+    part_params: Vec<Option<Vec<ir::Value>>>,
+    /// For each scope, whether its frame has had an activation counted
+    /// for it that is not made yet: a closure not made counted it, where
+    /// the frame had none. It is made before anything may look at the
+    /// frame ([`Emitter::tally`], [`Emitter::record`], [`Trap`]).
+    pends: Vec<Variable>,
+    /// For each instruction that makes a closure not made: the closure,
+    /// where the code was entered from a frame that holds it (it was
+    /// made when the code left); else 0.
+    reals: Vec<((usize, usize), Variable)>,
+    /// What the closures not made were made as, for the frames written
+    /// after the slots ([`Emitter::flush`], [`Emitter::record`]).
+    over: Vec<(Value, ir::Value)>,
+    /// The frame compiled, whatever frame the code is writing.
+    home_frame: Variable,
+    /// Whether the method has a closure that is not made.
+    virtual_closures: bool,
+    /// Where the values a closure holds are put for the runtime to make
+    /// it.
+    held: ir::StackSlot,
     /// The block of the graph being generated.
     current: usize,
     /// The receiver of the send being generated, as a number, if it is a
@@ -1638,7 +1674,34 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let owed = b.declare_var(I64);
         let none = b.ins().iconst(I64, 0);
         b.def_var(owed, none);
-        let lazy = graph.floats.contains(&1);
+        let virtual_closures = graph.lazy.contains(&true);
+        let reals: Vec<((usize, usize), Variable)> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.nodes.clone().map(move |id| (block.scope, id)))
+            .filter(|&(_, id)| graph.lazy[id])
+            .filter_map(|(scope, id)| {
+                let v = b.declare_var(I64);
+                b.def_var(v, none);
+                Some(((scope, graph.nodes[id].state.as_ref()?.ip), v))
+            })
+            .collect();
+        let lazy = graph.floats.contains(&1) || virtual_closures;
+        let pends: Vec<Variable> = graph
+            .scopes
+            .iter()
+            .map(|_| {
+                let v = b.declare_var(I64);
+                b.def_var(v, none);
+                v
+            })
+            .collect();
+        let home_frame = b.declare_var(I64);
+        let held = b.create_sized_stack_slot(ir::StackSlotData::new(
+            ir::StackSlotKind::ExplicitSlot,
+            8 * crate::graph::MAX_HELD as u32,
+            3,
+        ));
         let leave = b.create_block();
         let mut signature = Signature::new(call_conv);
         signature.params.extend([AbiParam::new(I64); 4]);
@@ -1678,6 +1741,13 @@ impl<'a, 'u> Emitter<'a, 'u> {
             .map(|block| {
                 let main = b.create_block();
                 for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
+                    // A closure not made is the values it holds.
+                    if let Some(n) = block.virt[k] {
+                        for _ in 0..n {
+                            b.append_block_param(main, I64);
+                        }
+                        continue;
+                    }
                     b.append_block_param(main, I64);
                     if block.float[k] {
                         b.append_block_param(main, ir::types::F64);
@@ -1716,6 +1786,14 @@ impl<'a, 'u> Emitter<'a, 'u> {
             {
                 stubs[after].get_or_insert_with(|| b.create_block());
             }
+            // A closure not made, where the clock does not allow that:
+            // made on the frame, like the above.
+            if let Some(id) = block.nodes.clone().last()
+                && matches!(graph.nodes[id].op, Op::Made { .. })
+                && let End::Jump(after) = block.end
+            {
+                stubs[after].get_or_insert_with(|| b.create_block());
+            }
         }
         let inner = graph
             .scopes
@@ -1740,6 +1818,14 @@ impl<'a, 'u> Emitter<'a, 'u> {
             values: vec![None; graph.nodes.len()],
             raws: vec![None; graph.nodes.len()],
             raw_params: Vec::new(),
+            parts: vec![None; graph.nodes.len()],
+            part_params: Vec::new(),
+            pends,
+            reals,
+            over: Vec::new(),
+            home_frame,
+            virtual_closures,
+            held,
             current: 0,
             fkey: None,
             calling: false,
@@ -1792,6 +1878,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b.def_var(self.base, base);
         self.b.def_var(self.args, args);
         self.b.def_var(self.frame, frame);
+        self.b.def_var(self.home_frame, frame);
         self.b.def_var(self.arg_count, count);
     }
 
@@ -1907,9 +1994,40 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// such numbers after this: it leaves, or goes on from the frame.
     fn flush(&mut self, block: &Block, state: &State) -> Option<()> {
         let mut floats: Vec<(Value, ir::Value)> = Vec::new();
+        // A closure not made is made now, once: the slots that hold one
+        // of an instruction's making hold the same one.
+        // The outermost method's first: an inlined body's frame has its
+        // closure.
+        self.over.clear();
+        let mut keys: Vec<((usize, usize), Value)> = Vec::new();
+        for (k, &v) in state.slots.iter().enumerate() {
+            if block.dirty(k, v)
+                && self.graph.virt(self.current, v).is_some()
+                && let Some(key) = self.graph.maker(self.current, v)
+                && !keys.iter().any(|m| m.0 == key)
+            {
+                keys.push((key, v));
+            }
+        }
+        keys.sort_by_key(|m| self.graph.scopes[m.0.0].level);
+        let mut closures: Vec<((usize, usize), ir::Value)> = Vec::new();
+        for (key, v) in keys {
+            let x = self.realize(key, v, state)?;
+            closures.push((key, x));
+            for &w in &state.slots {
+                if self.graph.maker(self.current, w) == Some(key)
+                    && !self.over.iter().any(|m| m.0 == w)
+                {
+                    self.over.push((w, x));
+                }
+            }
+        }
         for (k, &v) in state.slots.iter().enumerate() {
             if block.dirty(k, v) {
-                let x = if self.graph.float(self.current, v) {
+                let x = if self.graph.virt(self.current, v).is_some() {
+                    let key = self.graph.maker(self.current, v)?;
+                    closures.iter().find(|m| m.0 == key)?.1
+                } else if self.graph.float(self.current, v) {
                     match floats.iter().find(|m| m.0 == v) {
                         Some(m) => m.1,
                         None => {
@@ -1925,6 +2043,52 @@ impl<'a, 'u> Emitter<'a, 'u> {
             }
         }
         Some(())
+    }
+
+    /// The closure `v`, one that is not made until the code leaves with
+    /// it: the one there is, or one the runtime makes now, of the
+    /// instruction `key` ([`MakeClosure`]). The frame that makes it is
+    /// the frame compiled, or an inlined method's, written first, with
+    /// those it is inlined in ([`Emitter::record`]); `state` is the
+    /// stack the code leaves with.
+    fn realize(&mut self, key: (usize, usize), v: Value, state: &State) -> Option<ir::Value> {
+        let u = *self.units.get(key.0)?;
+        let held = self.held(v)?;
+        let arity = i64::from(u.bytes[key.1 + 1] & 15);
+        let shape = (key.1 as i64 + 4) | arity << 32 | (held.len() as i64) << 40;
+        let real = self.b.use_var(self.real(key)?);
+        let (make, done) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(done, I64);
+        self.b.ins().brif(real, done, &[real.into()], make, &[]);
+        self.b.switch_to_block(make);
+        self.b.seal_block(make);
+        for (k, &x) in held.iter().enumerate() {
+            self.b.ins().stack_store(I64, x, self.held, 8 * k as i32);
+        }
+        let frame = if key.0 == 0 {
+            self.b.use_var(self.home_frame)
+        } else {
+            self.record(key.0, state, 0)?
+        };
+        let at = self.b.ins().stack_addr(I64, self.held, 0);
+        let shape = self.b.ins().iconst(I64, shape);
+        let helper = self
+            .b
+            .ins()
+            .iconst(I64, self.u.make_closure as usize as i64);
+        // The runtime gives the frame its activation, if it has none.
+        self.tally_clock();
+        let call =
+            self.b
+                .ins()
+                .call_indirect(self.step_signature, helper, &[self.regs, frame, shape, at]);
+        let made = self.b.inst_results(call)[0];
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.def_var(*self.pends.get(key.0)?, zero);
+        self.b.ins().jump(done, &[made.into()]);
+        self.b.switch_to_block(done);
+        self.b.seal_block(done);
+        Some(self.b.block_params(done)[0])
     }
 
     /// Slot `k` of the frame before the send being generated.
@@ -2028,7 +2192,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         for (k, &s) in chain.iter().enumerate() {
             let serial = (*self.serials.get(s)?)?;
             let scope = &graph.scopes[s];
-            let held = self.val(*state.slots.get(scope.bp)?)?;
+            let held = self.made(*state.slots.get(scope.bp)?)?;
             let callee = self.b.ins().iadd_imm_s(below, i64::from(fl.size));
             let next_ip = self.b.ins().iconst(I64, scope.next as i64);
             self.b.ins().store(f, next_ip, below, fl.ip);
@@ -2054,7 +2218,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                         self.b.ins().load(I64, f, targets, at(TARGET_METHOD)?),
                         self.b.ins().load(I64, f, targets, at(TARGET_LITERALS)?),
                         self.b.ins().load(I64, f, targets, at(TARGET_MIXIN)?),
-                        self.val(*state.slots.get(home.bp)?)?,
+                        self.made(*state.slots.get(home.bp)?)?,
                         self.b
                             .ins()
                             .iconst(ir::types::I32, i64::try_from(code + 1).ok()?),
@@ -2092,6 +2256,26 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(done);
             self.b.seal_block(done);
+            // An activation counted for it and not made: made now.
+            if self.unmade(s) {
+                let var = *self.pends.get(s)?;
+                let pend = self.b.use_var(var);
+                let (make, on) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(pend, make, &[], on, &[]);
+                self.b.switch_to_block(make);
+                self.b.seal_block(make);
+                self.b.set_cold_block(make);
+                let helper = self.b.ins().iconst(I64, u.make_closure as usize as i64);
+                self.b.ins().call_indirect(
+                    self.step_signature,
+                    helper,
+                    &[self.regs, callee, zero, zero],
+                );
+                self.b.def_var(var, zero);
+                self.b.ins().jump(on, &[]);
+                self.b.switch_to_block(on);
+                self.b.seal_block(on);
+            }
             if k + 1 == chain.len() {
                 let ip = self.b.ins().iconst(I64, ip as i64);
                 self.b.ins().store(f, ip, callee, fl.ip);
@@ -2130,6 +2314,16 @@ impl<'a, 'u> Emitter<'a, 'u> {
             let flag = self.b.use_var(*self.written.get(s)?);
             let bit = self.b.ins().ishl_imm_u(flag, k as i64);
             written = self.b.ins().bor(written, bit);
+            // An activation counted for it and not made: the runtime
+            // makes it.
+            if self.unmade(s) {
+                let var = *self.pends.get(s)?;
+                let pend = self.b.use_var(var);
+                let bit = self.b.ins().ishl_imm_u(pend, 16 + k as i64);
+                written = self.b.ins().bor(written, bit);
+                let zero = self.b.ins().iconst(I64, 0);
+                self.b.def_var(var, zero);
+            }
         }
         let ip = self.b.ins().iconst(I64, state.ip as i64);
         let depth = state.slots.len().checked_sub(scope.base)? as i64;
@@ -2230,12 +2424,23 @@ impl<'a, 'u> Emitter<'a, 'u> {
             let there = self.target(scope, TARGET_CODE)?;
             self.guard(there, slow);
         }
-        let frame = self.b.use_var(self.frame);
-        let level = i64::try_from(graph.scopes[scope].level).ok()?;
-        let callee = self.b.ins().iadd_imm_s(frame, level * i64::from(fl.size));
-        let limit = self.reg(REGS_FRAMES_LIMIT);
-        let fits = self.b.ins().icmp(IntCC::UnsignedLessThan, callee, limit);
-        self.guard(fits, slow);
+        // Room for its frame and for those of what is inlined in it:
+        // seen once, where the method compiled's send goes to a method.
+        if graph.scopes[scope].parent == 0 {
+            let deepest = graph
+                .scopes
+                .iter()
+                .enumerate()
+                .filter(|&(s, _)| graph.chain(s).contains(&scope))
+                .map(|(_, s)| s.level)
+                .max()?;
+            let frame = self.b.use_var(self.frame);
+            let level = i64::try_from(deepest).ok()?;
+            let callee = self.b.ins().iadd_imm_s(frame, level * i64::from(fl.size));
+            let limit = self.reg(REGS_FRAMES_LIMIT);
+            let fits = self.b.ins().icmp(IntCC::UnsignedLessThan, callee, limit);
+            self.guard(fits, slow);
+        }
         let serials = self.reg(REGS_SERIAL);
         let serial = self.b.ins().load(I64, f, serials, 0);
         let after = self.b.ins().iadd_imm_s(serial, 1);
@@ -2243,6 +2448,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
         *self.serials.get_mut(scope)? = Some(serial);
         let zero = self.b.ins().iconst(I64, 0);
         self.b.def_var(*self.written.get(scope)?, zero);
+        if self.unmade(scope) {
+            self.b.def_var(*self.pends.get(scope)?, zero);
+        }
         let (on, args) = self.pass(block.edges.get(edge)?)?;
         self.b.ins().jump(on, &args);
         self.settle()
@@ -2270,6 +2478,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let mut args = Vec::new();
         for (k, _) in to.live.iter().enumerate().filter(|&(_, &live)| live) {
             let v = *edge.slots.get(k)?;
+            if to.virt[k].is_some() {
+                args.extend(self.held(v)?.into_iter().map(ir::BlockArg::from));
+                continue;
+            }
             args.push(self.val(v)?.into());
             if to.float[k] {
                 args.push(self.raw(v)?.into());
@@ -2315,6 +2527,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
             let mut args: Vec<ir::BlockArg> = Vec::new();
             for (k, _) in to.live.iter().enumerate().filter(|&(_, &live)| live) {
                 let v = *edge.slots.get(k)?;
+                if to.virt[k].is_some() {
+                    args.extend(self.held(v)?.into_iter().map(ir::BlockArg::from));
+                    continue;
+                }
                 let x = match floats.iter().find(|m| m.0 == v) {
                     Some(m) => m.1,
                     None => self.val(v)?,
@@ -2327,6 +2543,38 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.b.ins().jump(self.mains[edge.to], &args);
         }
         Some(())
+    }
+
+    /// Where the closure the instruction `key` makes is, if it is made.
+    fn real(&self, key: (usize, usize)) -> Option<Variable> {
+        self.reals.iter().find(|m| m.0 == key).map(|m| m.1)
+    }
+
+    /// The value of `v` for a frame written after the slots: a closure
+    /// not made until then is the one made ([`Emitter::flush`]).
+    fn made(&self, v: Value) -> Option<ir::Value> {
+        match self.over.iter().find(|m| m.0 == v) {
+            Some(m) => Some(m.1),
+            None => self.val(v),
+        }
+    }
+
+    /// Whether the code of scope `index` has a closure that is not made
+    /// ([`Graph::lazy`]).
+    fn unmade(&self, index: usize) -> bool {
+        self.graph
+            .blocks
+            .iter()
+            .any(|b| b.scope == index && b.nodes.clone().any(|id| self.graph.lazy[id]))
+    }
+
+    /// The values that `v` holds, a closure not made in the block being
+    /// generated.
+    fn held(&self, v: Value) -> Option<Vec<ir::Value>> {
+        match v {
+            Value::Param(k) => self.part_params.get(k as usize)?.clone(),
+            Value::Node(id) => self.parts.get(id as usize)?.clone(),
+        }
     }
 
     /// The number of `v`, a Float kept as one in the block being
@@ -2435,6 +2683,15 @@ impl<'a, 'u> Emitter<'a, 'u> {
             if !graph.warm[block.ip] {
                 self.b.set_cold_block(stub);
             }
+            // Not entered from the frame: the interpreter goes on.
+            if block.shut {
+                self.b.set_cold_block(stub);
+                self.step(block.ip, block.depth, None)?;
+                let on = self.b.create_block();
+                self.b.switch_to_block(on);
+                self.b.set_cold_block(on);
+            }
+
             // A slot the block takes as a number must hold a Float: the
             // frame may hold anything there. If it does not, the
             // interpreter runs the instruction.
@@ -2455,6 +2712,19 @@ impl<'a, 'u> Emitter<'a, 'u> {
             }
             for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
                 let v = self.load_slot(k);
+                // A closure the block takes as the values it holds: the
+                // slot is known to hold it, made; it is the one there is
+                // from here on ([`Emitter::realize`]).
+                if let Some(n) = block.virt[k] {
+                    let (f, o) = (Self::flags(), u.object);
+                    for i in 0..usize::from(n) {
+                        let word = i32::try_from(o.closure_copied + i).ok()?;
+                        args.push(self.b.ins().load(I64, f, v, o.slots + 8 * word).into());
+                    }
+                    let real = self.real(block.known[k]?)?;
+                    self.b.def_var(real, v);
+                    continue;
+                }
                 args.push(v.into());
                 if block.float[k] {
                     let other = *refuse.get_or_insert_with(|| self.b.create_block());
@@ -2482,6 +2752,18 @@ impl<'a, 'u> Emitter<'a, 'u> {
         // interpreter goes on.
         if let Some(stub) = self.stubs[index] {
             self.b.switch_to_block(stub);
+            if block.shut {
+                self.b.set_cold_block(stub);
+                let state = State {
+                    ip: block.ip,
+                    slots: vec![Value::Param(0); block.depth],
+                };
+                self.trap(block, &state, None)?;
+                let on = self.b.create_block();
+                self.b.switch_to_block(on);
+                self.b.set_cold_block(on);
+            }
+
             let mut args: Vec<ir::BlockArg> = Vec::new();
             let mut refuse = None;
             // A block inside a run: the clock must allow what the run's
@@ -2499,6 +2781,19 @@ impl<'a, 'u> Emitter<'a, 'u> {
             }
             for (k, _) in block.live.iter().enumerate().filter(|&(_, &live)| live) {
                 let v = self.load_slot(k);
+                // A closure the block takes as the values it holds: the
+                // slot is known to hold it, made; it is the one there is
+                // from here on ([`Emitter::realize`]).
+                if let Some(n) = block.virt[k] {
+                    let (f, o) = (Self::flags(), u.object);
+                    for i in 0..usize::from(n) {
+                        let word = i32::try_from(o.closure_copied + i).ok()?;
+                        args.push(self.b.ins().load(I64, f, v, o.slots + 8 * word).into());
+                    }
+                    let real = self.real(block.known[k]?)?;
+                    self.b.def_var(real, v);
+                    continue;
+                }
                 args.push(v.into());
                 if block.float[k] {
                     let other = *refuse.get_or_insert_with(|| self.b.create_block());
@@ -2528,11 +2823,16 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let mut given = given.into_iter();
         self.current = index;
         let mut raws = vec![None; block.live.len()];
+        let mut parts = vec![None; block.live.len()];
         self.params = block
             .live
             .iter()
             .enumerate()
             .map(|(k, &live)| {
+                if live && let Some(n) = block.virt[k] {
+                    parts[k] = (0..n).map(|_| given.next()).collect();
+                    return None;
+                }
                 let v = if live { given.next() } else { None };
                 if live && block.float[k] {
                     raws[k] = given.next();
@@ -2541,6 +2841,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
             })
             .collect();
         self.raw_params = raws;
+        self.part_params = parts;
         for id in block.nodes.clone() {
             let node = &graph.nodes[id];
             let v = match node.op {
@@ -2593,9 +2894,31 @@ impl<'a, 'u> Emitter<'a, 'u> {
                         .map(|&v| self.val(v))
                         .collect::<Option<Vec<_>>>()?;
                     let slow = self.b.create_block();
-                    let c = self.make(ip, &held, arity, slow);
+                    let c = if graph.lazy[id] {
+                        self.count_closure(block.scope, slow)?;
+                        self.parts[id] = Some(held);
+                        let none = self.b.ins().iconst(I64, 0);
+                        self.b.def_var(self.real((block.scope, ip))?, none);
+                        none
+                    } else if block.scope == 0 {
+                        self.make(ip, &held, arity, slow)
+                    } else {
+                        return None;
+                    };
                     let on = self.b.create_block();
                     self.b.ins().jump(on, &[]);
+                    // In an inlined method, where the clock does not
+                    // allow it: made on the method's frame.
+                    if block.scope != 0 {
+                        self.b.switch_to_block(slow);
+                        self.b.seal_block(slow);
+                        self.b.set_cold_block(slow);
+                        self.framed_closure(block, state, after)?;
+                        self.b.switch_to_block(on);
+                        self.b.seal_block(on);
+                        self.values[id] = Some(c);
+                        continue;
+                    }
                     // No room, or no leave to allocate: the interpreter's,
                     // on the frame, which is also where the frame is
                     // entered at this instruction.
@@ -2614,11 +2937,15 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 }
                 Op::Copied { closure, index } => {
                     let o = u.object;
-                    let closure = self.val(closure)?;
-                    let word = i32::try_from(o.closure_copied + index).ok()?;
-                    self.b
-                        .ins()
-                        .load(I64, Self::flags(), closure, o.slots + 8 * word)
+                    if graph.virt(self.current, closure).is_some() {
+                        *self.held(closure)?.get(index)?
+                    } else {
+                        let closure = self.val(closure)?;
+                        let word = i32::try_from(o.closure_copied + index).ok()?;
+                        self.b
+                            .ins()
+                            .load(I64, Self::flags(), closure, o.slots + 8 * word)
+                    }
                 }
                 Op::Indirect { vector, index } | Op::SetIndirect { vector, index, .. } => {
                     let state = node.state.as_ref()?;
@@ -2774,24 +3101,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 };
                 self.ret(result);
             }
-            End::Closure { state, next } => {
-                let scope = &graph.scopes[block.scope];
-                let Some((copied, 1, Flow::Closure { .. })) = effect(&u, state.ip) else {
-                    return None;
-                };
-                let arity = (u.bytes[state.ip + 1] & 15) as usize;
-                self.flush(block, state)?;
-                // The method's frame, written but not pushed, is the
-                // frame the closure is made in.
-                let callee = self.record(block.scope, state, state.ip)?;
-                let base = self.b.use_var(self.base);
-                let locals = self.b.ins().iadd_imm_s(base, 8 * scope.base as i64);
-                self.b.def_var(self.frame, callee);
-                self.b.def_var(self.base, locals);
-                let d = state.slots.len().checked_sub(scope.base)?;
-                self.max_depth = self.max_depth.max(state.slots.len() + 1);
-                self.closure(block.scope, state.ip, d, copied, arity, *next)?;
-            }
+            End::Closure { state, next } => self.framed_closure(block, state, *next)?,
             End::Home { answer, state } => {
                 let (f, o, fl) = (Self::flags(), u.object, u.frame);
                 let slow = self.b.create_block();
@@ -2867,6 +3177,30 @@ impl<'a, 'u> Emitter<'a, 'u> {
             }
         }
         Some(())
+    }
+
+    /// The instruction of `state`, in an inlined method or body, makes a
+    /// closure on the method's frame ([`End::Closure`]): the frame is
+    /// written, the closure made in line on the stack, and the code goes
+    /// on at `next` from what the stack holds.
+    fn framed_closure(&mut self, block: &Block, state: &State, next: usize) -> Option<()> {
+        let u = self.units[block.scope];
+        let scope = &self.graph.scopes[block.scope];
+        let Some((copied, 1, Flow::Closure { .. })) = effect(&u, state.ip) else {
+            return None;
+        };
+        let arity = (u.bytes[state.ip + 1] & 15) as usize;
+        self.flush(block, state)?;
+        // The method's frame, written but not pushed, is the frame the
+        // closure is made in.
+        let callee = self.record(block.scope, state, state.ip)?;
+        let base = self.b.use_var(self.base);
+        let locals = self.b.ins().iadd_imm_s(base, 8 * scope.base as i64);
+        self.b.def_var(self.frame, callee);
+        self.b.def_var(self.base, locals);
+        let d = state.slots.len().checked_sub(scope.base)?;
+        self.max_depth = self.max_depth.max(state.slots.len() + 1);
+        self.closure(block.scope, state.ip, d, copied, arity, next)
     }
 
     /// A word of the table's entry for the code of the method inlined as
@@ -3029,7 +3363,8 @@ impl<'a, 'u> Emitter<'a, 'u> {
         let below = self.b.ins().iadd_imm_s(frame, -i64::from(u.frame.size));
         self.b.ins().store(f, below, self.regs, REGS_FRAME);
         let returned = self.b.ins().iconst(I64, RETURNED as i64);
-        self.tally();
+        // The frame is gone: an activation counted for it is never made.
+        self.tally_clock();
         self.b.ins().return_(&[returned]);
     }
     /// The instruction at `ip`, one that ends its block with
@@ -3544,6 +3879,20 @@ impl<'a, 'u> Emitter<'a, 'u> {
             let send = self.send?;
             let state = self.graph.nodes[send.node].state.as_ref()?;
             let v = *state.slots.get(d.checked_sub(1 + n)?)?;
+            // A receiver that is a closure not made: the send calls it,
+            // and its body is inlined.
+            if self.graph.virt(send.block, v).is_some() {
+                let &(case, edge, scope) = self.graph.blocks[send.block].inlined.first()?;
+                self.send.as_mut()?.case = case;
+                let slow = self.b.create_block();
+                self.enter(edge, scope, slow)?;
+                self.b.switch_to_block(slow);
+                self.b.seal_block(slow);
+                self.b.set_cold_block(slow);
+                let framed = self.frame()?;
+                self.b.ins().jump(framed, &[]);
+                return Some(());
+            }
             if self.graph.float(send.block, v) {
                 let (raw, shadow) = (self.raw(v)?, self.val(v)?);
                 let slow = self.b.create_block();
@@ -4591,10 +4940,82 @@ impl<'a, 'u> Emitter<'a, 'u> {
         Some(())
     }
 
+    /// Counts a closure of the frame of `scope` that is not made
+    /// ([`Graph::lazy`]), and the frame's activation with it if the
+    /// frame has none, made or counted: as the interpreter counts them
+    /// where it makes them. To `slow`, nothing done, if the clock does
+    /// not allow two allocations.
+    fn count_closure(&mut self, scope: usize, slow: ir::Block) -> Option<()> {
+        let (f, fl) = (Self::flags(), self.u.frame);
+        let owed = self.b.use_var(self.owed);
+        let allowance = self.reg(REGS_ALLOWANCE);
+        let with = self.b.ins().iadd_imm_s(owed, 2);
+        let may = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, allowance, with);
+        self.guard(may, slow);
+        let frame = self.b.use_var(self.home_frame);
+        let have = if scope == 0 {
+            self.b.ins().load(I64, f, frame, fl.activation)
+        } else {
+            // An inlined method's frame has one only once it is written.
+            let level = i32::try_from(self.graph.scopes.get(scope)?.level).ok()?;
+            let its = self
+                .b
+                .ins()
+                .load(I64, f, frame, level * fl.size + fl.activation);
+            let written = self.b.use_var(*self.written.get(scope)?);
+            let none = self.b.ins().iconst(I64, 0);
+            self.b.ins().select(written, its, none)
+        };
+        let var = *self.pends.get(scope)?;
+        let pend = self.b.use_var(var);
+        let either = self.b.ins().bor(have, pend);
+        let (one, two) = (self.b.ins().iconst(I64, 1), self.b.ins().iconst(I64, 2));
+        let n = self.b.ins().select(either, one, two);
+        let more = self.b.ins().iadd(owed, n);
+        self.b.def_var(self.owed, more);
+        let pend = self.b.ins().select(have, pend, one);
+        self.b.def_var(var, pend);
+        Some(())
+    }
+
     /// Puts on the VM's clock the allocations counted in a register
-    /// ([`Emitter::count_unmade`]). Before anything looks at the clock:
+    /// ([`Emitter::count_unmade`]), and gives the frame compiled the
+    /// activation that was counted for it and not made, if there is
+    /// one. Before anything looks at the clock or may look at the frame:
     /// an allocation in line, any call, leaving the code.
     fn tally(&mut self) {
+        self.tally_clock();
+        if !self.virtual_closures {
+            return;
+        }
+        let var = self.pends[0];
+        let pend = self.b.use_var(var);
+        let (make, done) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(pend, make, &[], done, &[]);
+        self.b.switch_to_block(make);
+        self.b.seal_block(make);
+        self.b.set_cold_block(make);
+        let frame = self.b.use_var(self.home_frame);
+        let zero = self.b.ins().iconst(I64, 0);
+        let helper = self
+            .b
+            .ins()
+            .iconst(I64, self.u.make_closure as usize as i64);
+        self.b
+            .ins()
+            .call_indirect(self.step_signature, helper, &[self.regs, frame, zero, zero]);
+        self.b.def_var(var, zero);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.b.seal_block(done);
+    }
+
+    /// Puts on the VM's clock the allocations counted in a register
+    /// ([`Emitter::count_unmade`]).
+    fn tally_clock(&mut self) {
         if !self.lazy {
             return;
         }
@@ -5257,10 +5678,13 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// Whether the code of scope `index` makes a closure: its frame then
     /// has an activation of the code's own making.
     fn makes(&self, index: usize) -> bool {
-        self.graph
-            .blocks
-            .iter()
-            .any(|b| b.scope == index && matches!(b.end, End::Closure { .. }))
+        self.graph.blocks.iter().any(|b| {
+            b.scope == index
+                && (matches!(b.end, End::Closure { .. })
+                    || b.nodes
+                        .clone()
+                        .any(|id| matches!(self.graph.nodes[id].op, Op::Made { .. })))
+        })
     }
 
     /// Whether a closure may have the frame of scope `index` as its home:
@@ -5559,6 +5983,10 @@ mod tests {
         unsafe { invoke(regs, &LAYOUT, target, key, frame, base, site_code, shape) }
     }
 
+    extern "C" fn never_made(_: *mut Regs, _: *mut u8, _: u64, _: *const u64) -> u64 {
+        unreachable!("no closure is made late here")
+    }
+
     extern "C" fn never_learn(_: *mut Regs, _: u64) -> u64 {
         0
     }
@@ -5601,6 +6029,7 @@ mod tests {
             invoke: invoking,
             learn: never_learn,
             make_float: never_learn,
+            make_closure: never_made,
             not_float: never_learn,
             speculate: false,
             epoch: 0,
@@ -5872,7 +6301,8 @@ mod tests {
 
     /// Runs, from the send on, a method that makes a closure holding
     /// its local 0 and sends it `value`: the closure's body answers that
-    /// value plus one. The closure is on the stack, holding `held`.
+    /// value plus one. The closure holds `held`, and is not made unless
+    /// the code leaves with it ([`making`] then makes it).
     /// Answers as [`inlined`] does.
     #[allow(clippy::type_complexity)]
     fn closed(held: u64) -> Option<(u64, [u64; 16], [u64; 24], u64, usize, u64)> {
@@ -5898,28 +6328,31 @@ mod tests {
         let mut u = unit(&code, 1);
         u.sites = &value;
         (u.trap, u.step) = (trapping, leaving);
+        u.make_closure = making;
         let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
         // The slot above the local holds the closure made at 1, and its
-        // body is inlined at the send.
+        // body is inlined at the send: the closure need not be made.
+        assert!(g.lazy.contains(&true));
         let send = g.block_at(0, 9).expect("a block");
         assert_eq!(g.blocks[send].known, [None, Some((0, 1))]);
         assert_eq!(g.scopes.len(), 2, "the body is inlined");
         assert_eq!(g.scopes[1].closure, Some((5, 9, 1)));
         assert_eq!((g.scopes[1].bp, g.scopes[1].base), (1, 2));
         let c = jit.compile(&u).expect("compiles");
-        // A closure of lineage 5: its header, its size, the activation
-        // that made it, where its body starts, its arity, what it holds.
-        let closure = [5u64 << 40, 4, 0, 0, 0, held];
         let mut stack = [0u64; 16];
         let mut frames = [0u64; 24];
         (frames[0], frames[5], frames[7]) = (333, 2, 9001);
-        stack[3] = closure.as_ptr() as u64 + 1;
+        // The local the closure holds.
+        stack[2] = held;
         let mut serial = 40u64;
         let mut regs = regs(&mut stack, &mut frames);
         regs.frames_limit = usize::MAX as *mut u8;
         regs.serial = &raw mut serial;
+        // The clock allows the closure and its activation.
+        regs.allowance = 8;
         LEFT.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
-        let status = (c.entry)(&mut regs, 9);
+        MADE.store(0, core::sync::atomic::Ordering::Relaxed);
+        let status = (c.entry)(&mut regs, 0);
         let left = LEFT.load(core::sync::atomic::Ordering::Relaxed);
         let top = (regs.frame as usize).wrapping_sub(frames.as_ptr() as usize);
         Some((status, stack, frames, serial, top, left))
@@ -5939,6 +6372,9 @@ mod tests {
         assert_eq!(stack[4..], [0; 12]);
         assert_eq!(left, u64::MAX);
         assert_eq!(top as isize, -96);
+        // The closure was never made.
+        assert_eq!(stack[3], 0);
+        assert_eq!(MADE.load(core::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -6081,6 +6517,13 @@ mod tests {
         // The frame compiled's receiver and method, and the closure; the
         // answer goes where the closure is, and the locals follow.
         assert_eq!((body[0], body[7], body[9]), (333, 9001, stack[3]));
+        // The closure was made on the way out, by the frame compiled:
+        // its body starts at 5, it takes no argument and holds one value.
+        assert_eq!(stack[3], 7001);
+        assert_eq!(
+            MADE.load(core::sync::atomic::Ordering::Relaxed),
+            5 | 1 << 40
+        );
         assert_eq!((body[6], body[3], body[5], body[11]), (40, 3, 4, 7));
         // The stack: the value held is the first local, then the operands.
         assert_eq!(stack[4..7], [103, 103, 1 << 1]);
@@ -6097,6 +6540,14 @@ mod tests {
     /// Where the helper for leaving an inlined method was last called:
     /// the instruction and the depth.
     static LEFT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static MADE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    /// As the runtime's [`MakeClosure`]: notes the shape, and answers a
+    /// word that stands for the closure.
+    extern "C" fn making(_: *mut Regs, _: *mut u8, shape: u64, _: *const u64) -> u64 {
+        MADE.store(shape, core::sync::atomic::Ordering::Relaxed);
+        7001
+    }
 
     extern "C" fn leaving(_: *mut Regs, ip: u64, depth: u64, _: u64) -> u64 {
         LEFT.store(ip << 8 | depth, core::sync::atomic::Ordering::Relaxed);

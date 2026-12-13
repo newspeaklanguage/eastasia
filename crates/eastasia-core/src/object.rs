@@ -1502,8 +1502,11 @@ impl Heap {
     /// The program's allocations there were `counted`: the two differ by
     /// the Floats compiled code kept as numbers.
     pub(crate) fn nursery_take(&mut self, space: Space, to: usize, counted: usize, objects: usize) {
+        // No room was given: nothing was allocated there, but what
+        // compiled code counted and did not make is counted all the same.
         if to == 0 {
-            debug_assert!(objects == 0 && counted == 0);
+            debug_assert!(objects == 0);
+            self.next_seq += counted as u64;
             return;
         }
         match space {
@@ -2172,6 +2175,13 @@ impl Heap {
         let v = self.allocate(class, space, body);
         self.next_seq -= 1;
         v
+    }
+
+    /// Takes the last allocation off the program's count: an object the
+    /// program's allocation was counted for earlier, when compiled code
+    /// did not make it.
+    pub(crate) fn uncount(&mut self) {
+        self.next_seq -= 1;
     }
 
     /// What collections cleared since this was last asked: for each
