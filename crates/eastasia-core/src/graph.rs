@@ -312,6 +312,10 @@ pub struct Block {
     /// as a number ([`Graph::floats`]): the number, and beside it the
     /// Float itself if there is one yet, else 0.
     pub float: Vec<bool>,
+    /// For a block whose send is covered ([`Graph::covered`]): how many
+    /// allocations the clock must allow where the block is entered from
+    /// the frame, the run's first send not having looked; else 0.
+    pub promise: u8,
     /// Whether the block's send has been looked at for a closure's body
     /// to inline.
     seen: bool,
@@ -382,6 +386,13 @@ pub struct Graph {
     /// Float is made where the number is computed, because something
     /// takes it as an object ([`Graph::kinds`]).
     pub floats: Vec<u8>,
+    /// For each node: whether it is a send in a run of sends that each
+    /// answer a number, and not the run's first: the first has seen that
+    /// the allocation clock allows them all ([`Graph::runs`]).
+    pub covered: Vec<bool>,
+    /// For each node: how many allocations the rest of its run may
+    /// count after it.
+    pub ahead: Vec<u8>,
 }
 
 /// The longest method inlined, in bytes of code.
@@ -400,6 +411,13 @@ const MAX_LEVELS: usize = 4;
 
 /// The most methods inlined into one.
 const MAX_INLINES: usize = 32;
+/// The most sends in a run whose first looks at the allocation clock for
+/// them all ([`Graph::runs`]).
+const MAX_RUN: usize = 16;
+/// The most allocations one send that answers a number counts: an
+/// operation on a SmallInteger and a Float counts the SmallInteger's
+/// Float too.
+pub const RUN_COUNTS: u8 = 2;
 
 /// What kind of instruction the graph makes of one.
 enum Kind {
@@ -568,6 +586,8 @@ impl Graph {
             warm,
             deepest: 0,
             floats: Vec::new(),
+            covered: Vec::new(),
+            ahead: Vec::new(),
         };
         let mut candidates = std::collections::VecDeque::new();
         for start in 0..n {
@@ -1227,6 +1247,7 @@ impl Graph {
             clean: vec![true; entry],
             known: vec![None; entry],
             float: vec![false; entry],
+            promise: 0,
             seen: false,
         })
     }
@@ -1681,7 +1702,78 @@ impl Graph {
         for (block, float) in self.blocks.iter_mut().zip(params) {
             block.float = float;
         }
+        self.runs();
         Some(())
+    }
+
+    /// Finds the runs of sends that each answer a number
+    /// ([`Graph::covered`]): blocks that follow one another with no other
+    /// way in but from the frame, each ending with such a send and doing
+    /// nothing before it that allocates or calls. A send counts at most
+    /// [`RUN_COUNTS`] allocations, and a run has at most [`MAX_RUN`]
+    /// sends.
+    fn runs(&mut self) {
+        let mut into = vec![0usize; self.blocks.len()];
+        for block in &self.blocks {
+            for e in &block.edges {
+                into[e.to] += 1;
+            }
+        }
+        // A block's send that answers a number, the block going straight
+        // on to the next.
+        let tail = |g: &Graph, b: usize| -> Option<usize> {
+            let block = &g.blocks[b];
+            let last = block.nodes.clone().next_back()?;
+            let sends = matches!(g.nodes[last].op, Op::Small { .. } | Op::Send { .. });
+            let on = matches!(block.end, End::Jump(_));
+            (sends
+                && on
+                && g.floats[last] == 1
+                && block.edges.len() == 1
+                && block.inlined.is_empty())
+            .then_some(last)
+        };
+        let quiet = |g: &Graph, b: usize| {
+            let nodes = g.blocks[b].nodes.clone();
+            let before = nodes.end.saturating_sub(1);
+            (nodes.start..before)
+                .all(|id| !matches!(g.nodes[id].op, Op::Made { .. } | Op::SetIndirect { .. }))
+        };
+        // The block that follows `b` in a run.
+        let follows = |g: &Graph, b: usize| -> Option<usize> {
+            tail(g, b)?;
+            let to = g.blocks[b].edges[0].to;
+            let same = g.blocks[to].scope == g.blocks[b].scope && g.blocks[to].ip > g.blocks[b].ip;
+            (same && into[to] == 1 && tail(g, to).is_some() && quiet(g, to)).then_some(to)
+        };
+        self.covered = vec![false; self.nodes.len()];
+        self.ahead = vec![0; self.nodes.len()];
+        let mut led = vec![false; self.blocks.len()];
+        for b in 0..self.blocks.len() {
+            if let Some(to) = follows(self, b) {
+                led[to] = true;
+            }
+        }
+        for (first, &led) in led.iter().enumerate() {
+            if led || tail(self, first).is_none() {
+                continue;
+            }
+            let mut run = vec![first];
+            while let Some(to) = follows(self, *run.last().unwrap_or(&first)) {
+                run.push(to);
+            }
+            for part in run.chunks(MAX_RUN) {
+                for (i, &b) in part.iter().enumerate() {
+                    let Some(node) = tail(self, b) else { continue };
+                    let after = (part.len() - 1 - i) as u8 * RUN_COUNTS;
+                    self.ahead[node] = after;
+                    if i > 0 {
+                        self.covered[node] = true;
+                        self.blocks[b].promise = after + RUN_COUNTS;
+                    }
+                }
+            }
+        }
     }
 
     /// Offers, for each send not looked at yet that calls a closure made
