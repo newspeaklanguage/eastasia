@@ -249,8 +249,9 @@ pub enum VmError {
     RecursiveDoesNotUnderstand,
     /// A method header names an unknown native, or the wrong arity.
     BadNative(u32),
-    /// The frame stack exceeded [`MAX_FRAMES`]; the selectors of the
-    /// innermost frames, innermost first.
+    /// The frame stack exceeded [`MAX_FRAMES`]; the innermost frames and
+    /// the outermost few, innermost first, as `Class>>selector` (the
+    /// receiver's class).
     StackExhausted(Vec<String>),
     /// A getter or setter ran on an object without that slot.
     BadSlotAccess {
@@ -7079,28 +7080,44 @@ impl Vm {
         }
     }
 
+    /// The innermost 24 frames, then, if there are more, "..." and the
+    /// outermost 8, still innermost first: each `Class>>selector`, the
+    /// receiver's class, so that a recursion says which object recurses,
+    /// and the outermost frames say where it began.
     fn stack_exhausted(&self) -> VmError {
-        VmError::StackExhausted(
-            self.frames
-                .iter()
-                .rev()
-                .take(24)
-                .map(|f| self.method_selector(f.method))
-                .collect(),
-        )
+        const INNER: usize = 24;
+        const OUTER: usize = 8;
+        let label = |f: &Frame| {
+            alloc::format!(
+                "{}>>{}",
+                self.class_name_of(f.receiver),
+                self.method_selector(f.method)
+            )
+        };
+        let n = self.frames.len();
+        let mut top: Vec<String> = self.frames.iter().rev().take(INNER).map(label).collect();
+        if n > INNER + OUTER {
+            top.push(String::from("..."));
+        }
+        let rest = n.saturating_sub(INNER).min(OUTER);
+        top.extend(self.frames[..rest].iter().rev().map(label));
+        VmError::StackExhausted(top)
     }
 
-    fn bad_slot_access(&self, method: Value, receiver: Value) -> VmError {
-        let class = self.class_of(receiver);
-        let receiver_class = self
-            .heap
+    /// The name of `value`'s class, or "?".
+    fn class_name_of(&self, value: Value) -> String {
+        let class = self.class_of(value);
+        self.heap
             .behavior(class)
             .and_then(|b| self.heap.string_bytes(b.name()))
             .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_else(|| String::from("?"));
+            .unwrap_or_else(|| String::from("?"))
+    }
+
+    fn bad_slot_access(&self, method: Value, receiver: Value) -> VmError {
         VmError::BadSlotAccess {
             selector: self.method_selector(method),
-            receiver_class,
+            receiver_class: self.class_name_of(receiver),
         }
     }
 
