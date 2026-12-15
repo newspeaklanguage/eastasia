@@ -5407,6 +5407,28 @@ impl Vm {
                 self.stack.extend(args);
                 self.ordinary_send(selector, count, host)
             }
+            Outcome::RunMethod {
+                method,
+                receiver: target,
+                args: arguments,
+            } => {
+                // Its super and lexical sends look for its mixin's
+                // application in the receiver's class chain: there must be
+                // one.
+                let mixin = self
+                    .heap
+                    .method(method)
+                    .ok_or_else(|| VmError::Malformed("method expected"))?
+                    .mixin();
+                let class = self.class_of(target);
+                if self.find_application_of(mixin, class).is_err() {
+                    return self.native_failure(native, receiver, args, Reason::WrongKind(2), host);
+                }
+                let count = arguments.len();
+                self.stack.push(target);
+                self.stack.extend(arguments);
+                self.activate(method, count, host)
+            }
             Outcome::ActivateClosure { closure, args } => {
                 self.stack.push(closure);
                 let n = args.len();

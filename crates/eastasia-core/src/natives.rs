@@ -218,6 +218,7 @@ natives! {
     VmGenesisImage = 180 / 3: "`genesisImageFrom: root replacing: pairs keepingSources: keep`: a genesis image of what `root` reaches, as a ByteArray: `root` is its entry (role 32); a reference to the first object of each pair in the flat Array `pairs` is written as the second; no message loop, platform template, restore handler or incarnation; without `keep` (true), no method or class-header sources. The running program is not disturbed (EURASIA_BUILD_AND_DEPLOY_DESIGN_2026-11-21.md, section 4.3).",
     VmDeliverImage = 181 / 2: "`deliverImage: bytes named: name`: hands a genesis image (a ByteArray) to the host to keep as `name` (a String); the web page runs genesis on it and keeps the base image with its saved images; a host without that keeps nothing. Answers the receiver (build and deploy design, section 2.5).",
     VmReclassify = 183 / 2: "`vm reclassify: object as: class`: a one-command commit of `changeObjectClass` (`reflection-semantics.tex`; operation list, section 4): `object`'s class becomes `class`, and its layout is reconciled: the slots of every mixin application both class chains share keep their values, the others start as nil. Answers `object`. `#wrongKind: 1` if `object` is not an ordinary object (Regular, and not frozen, a value, shared, or an Alien, far reference or expat); `#wrongKind: 2` if `class` is not a class whose instances are ordinary objects, or a running activation on `object` would lose its current class.",
+    VmRunMethod = 186 / 3: "`vm run: method on: receiver withArguments: args`: runs `method` (a Method) on `receiver` with the Array `args`, with no lookup and whatever its access: its frame is as a send that found it would make, so its super and lexical sends start from its mixin's application in `receiver`'s class chain (the lowest, if there are several). For the language's own machinery, such as running a mixin's initializer in an application of it, and for mirrors; so the kernel answers it only to VMMirror, a capability. `#wrongKind: 1` if `method` is not a Method; `#wrongKind: 2` if `method`'s mixin is not applied in `receiver`'s class chain; `#wrongKind: 3` if `args` is not an Array; `#arity` if `args` is not as long as `method` takes.",
     AlienAsByteArray = 185 / 0: "`Alien>>asByteArray`: a new ByteArray with a copy of the bytes the host object holds (JavaScript: an `ArrayBuffer`, a typed array or a `DataView`, the range it views); fails with the host's error for anything else. The way back for the bytes a ByteArray carries out: a ByteArray passed to the host crosses as a new `Uint8Array` with a copy of its bytes. Explicit, because a typed array is often a live view (a canvas's pixels, wasm memory) that a silent copy would cut off.",
     VmAllClasses = 184 / 0: "`vm allClasses`: an Array of the classes (not metaclasses) that the roots strongly reach, cohort-wide, in the order they were made. It does not collect. One walk answers what `mixinApplicationsOf:` and `subclassesOf:` answer for every class at once, for a caller with many such questions (the atomic installer).",
     VmReleaseExpat = 182 / 1: "`vm releaseExpat: object`: the host can no longer reach `object` through its expat (FFI design; expat lifetime design, section 3.3): a call through it from then on fails in the host, and the expat no longer keeps `object` alive. Its number is not reused. Answers whether `object` was an expat of the running actor.",
@@ -786,6 +787,18 @@ pub enum Outcome {
         receiver: Value,
         /// The selector (a String).
         selector: Value,
+        /// The arguments.
+        args: Vec<Value>,
+    },
+    /// `vm run:on:withArguments:`: activate `method` on `receiver`, with no
+    /// lookup. The method and the arity have been checked; the interpreter
+    /// checks that the method's mixin is applied in the receiver's class
+    /// chain.
+    RunMethod {
+        /// The method.
+        method: Value,
+        /// The receiver.
+        receiver: Value,
         /// The arguments.
         args: Vec<Value>,
     },
@@ -2282,6 +2295,23 @@ pub fn invoke(
                 // Shift argument numbers: the object is argument 1 here.
                 Outcome::Fail(Reason::WrongKind(i)) => Outcome::Fail(Reason::WrongKind(i + 1)),
                 other => other,
+            }
+        }
+        Native::VmRunMethod => {
+            let method = arg(0);
+            let Some(arg_count) = ctx.heap.method(method).map(|m| m.header().arg_count) else {
+                return Outcome::Fail(Reason::WrongKind(1));
+            };
+            let Some(arguments) = ctx.heap.array_elements(arg(2)) else {
+                return Outcome::Fail(Reason::WrongKind(3));
+            };
+            if arguments.len() != arg_count as usize {
+                return Outcome::Fail(Reason::Arity);
+            }
+            Outcome::RunMethod {
+                method,
+                receiver: arg(1),
+                args: arguments.to_vec(),
             }
         }
         Native::VmGarbageCollect => Outcome::Collect,
