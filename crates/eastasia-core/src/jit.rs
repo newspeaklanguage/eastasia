@@ -58,7 +58,7 @@ use cranelift_codegen::{Context, ir::Function};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use eurasia_core::bytecode::{instruction_length, op};
 
-use crate::graph::{Answer, Block, Edge, End, Graph, Op, State, Value};
+use crate::graph::{Answer, Block, Edge, End, Graph, Op, State, Turn, Value};
 
 /// What compiled code reads from the VM, at a fixed address for the VM's
 /// life. The runtime fills it before compiled code runs and after every
@@ -1057,6 +1057,8 @@ pub struct Unit<'a> {
     pub epoch: u64,
     /// The send sites compiled from feedback, by instruction.
     pub sites: &'a [Site],
+    /// The lineages of false and true.
+    pub booleans: [u32; 2],
     /// Objects in memory.
     pub object: ObjectLayout,
 }
@@ -1586,7 +1588,21 @@ struct Emitter<'a, 'u> {
     /// for it that is not made yet: a closure not made counted it, where
     /// the frame had none. It is made before anything may look at the
     /// frame ([`Emitter::tally`], [`Emitter::record`], [`Trap`]).
+    ///
+    /// Not used for a scope of [`Emitter::plain`].
     pends: Vec<Variable>,
+    /// For each scope that has a closure not made, what its code says of
+    /// the closures its frame has made ([`Graph::turns`]).
+    turns: Vec<Option<Vec<Turn>>>,
+    /// For each scope, whether that is all there is to know: nowhere in
+    /// it is it open whether its frame has made a closure. Its frame is
+    /// then given the activation, if it has none, where the code leaves
+    /// after the first; nothing is kept of it while the code runs.
+    plain: Vec<bool>,
+    /// Where the frame compiled is, in the block being generated; none
+    /// in the code that blocks share, which they come to with nothing
+    /// pending.
+    place: Option<usize>,
     /// For each instruction that makes a closure not made: the closure,
     /// where the code was entered from a frame that holds it (it was
     /// made when the code left); else 0.
@@ -1695,6 +1711,20 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 b.def_var(v, none);
                 v
             })
+            .collect();
+        let turns: Vec<Option<Vec<Turn>>> = (0..graph.scopes.len())
+            .map(|s| {
+                graph
+                    .blocks
+                    .iter()
+                    .any(|b| b.scope == s && b.nodes.clone().any(|id| graph.lazy[id]))
+                    .then(|| graph.turns(u, s))
+                    .flatten()
+            })
+            .collect();
+        let plain = turns
+            .iter()
+            .map(|t| t.as_ref().is_some_and(|t| !t.contains(&Turn::Either)))
             .collect();
         let home_frame = b.declare_var(I64);
         let held = b.create_sized_stack_slot(ir::StackSlotData::new(
@@ -1821,6 +1851,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
             parts: vec![None; graph.nodes.len()],
             part_params: Vec::new(),
             pends,
+            turns,
+            plain,
+            place: None,
             reals,
             over: Vec::new(),
             home_frame,
@@ -1967,8 +2000,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
             .map_or(0, |&d| d as usize + 1)
             .max(self.graph.deepest);
         for index in 0..self.graph.blocks.len() {
+            let block = &self.graph.blocks[index];
+            let sent = self.graph.chain(block.scope).first().copied();
+            self.place = Some(sent.map_or(block.ip, |s| self.graph.scopes[s].next));
             self.lower(index)?;
         }
+        self.place = None;
         self.b.switch_to_block(self.leave);
         let zero = self.b.ins().iconst(I64, 0);
         self.tally();
@@ -2083,8 +2120,10 @@ impl<'a, 'u> Emitter<'a, 'u> {
                 .ins()
                 .call_indirect(self.step_signature, helper, &[self.regs, frame, shape, at]);
         let made = self.b.inst_results(call)[0];
-        let zero = self.b.ins().iconst(I64, 0);
-        self.b.def_var(*self.pends.get(key.0)?, zero);
+        if !self.plain[key.0] {
+            let zero = self.b.ins().iconst(I64, 0);
+            self.b.def_var(*self.pends.get(key.0)?, zero);
+        }
         self.b.ins().jump(done, &[made.into()]);
         self.b.switch_to_block(done);
         self.b.seal_block(done);
@@ -2257,9 +2296,20 @@ impl<'a, 'u> Emitter<'a, 'u> {
             self.b.switch_to_block(done);
             self.b.seal_block(done);
             // An activation counted for it and not made: made now.
-            if self.unmade(s) {
+            let plain = self.plain[s];
+            let at = chain.get(k + 1).map_or(ip, |&t| graph.scopes[t].next);
+            if if plain {
+                self.turn(s, at)? == Turn::Later
+            } else {
+                self.unmade(s)
+            } {
                 let var = *self.pends.get(s)?;
-                let pend = self.b.use_var(var);
+                let pend = if plain {
+                    let its = self.b.ins().load(I64, f, callee, fl.activation);
+                    self.b.ins().icmp_imm_u(IntCC::Equal, its, 0)
+                } else {
+                    self.b.use_var(var)
+                };
                 let (make, on) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().brif(pend, make, &[], on, &[]);
                 self.b.switch_to_block(make);
@@ -2271,7 +2321,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
                     helper,
                     &[self.regs, callee, zero, zero],
                 );
-                self.b.def_var(var, zero);
+                if !plain {
+                    self.b.def_var(var, zero);
+                }
                 self.b.ins().jump(on, &[]);
                 self.b.switch_to_block(on);
                 self.b.seal_block(on);
@@ -2316,7 +2368,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
             written = self.b.ins().bor(written, bit);
             // An activation counted for it and not made: the runtime
             // makes it.
-            if self.unmade(s) {
+            if self.plain[s] {
+                let at = chain.get(k + 1).map_or(state.ip, |&t| graph.scopes[t].next);
+                if self.turn(s, at)? == Turn::Later {
+                    written = self.b.ins().bor_imm_u(written, 1 << (16 + k));
+                }
+            } else if self.unmade(s) {
                 let var = *self.pends.get(s)?;
                 let pend = self.b.use_var(var);
                 let bit = self.b.ins().ishl_imm_u(pend, 16 + k as i64);
@@ -2448,7 +2505,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
         *self.serials.get_mut(scope)? = Some(serial);
         let zero = self.b.ins().iconst(I64, 0);
         self.b.def_var(*self.written.get(scope)?, zero);
-        if self.unmade(scope) {
+        if self.unmade(scope) && !self.plain[scope] {
             self.b.def_var(*self.pends.get(scope)?, zero);
         }
         let (on, args) = self.pass(block.edges.get(edge)?)?;
@@ -2557,6 +2614,11 @@ impl<'a, 'u> Emitter<'a, 'u> {
             Some(m) => Some(m.1),
             None => self.val(v),
         }
+    }
+
+    /// What the code of `scope` says of its frame at `ip`.
+    fn turn(&self, scope: usize, ip: usize) -> Option<Turn> {
+        self.turns.get(scope)?.as_ref()?.get(ip).copied()
     }
 
     /// Whether the code of scope `index` has a closure that is not made
@@ -2895,7 +2957,7 @@ impl<'a, 'u> Emitter<'a, 'u> {
                         .collect::<Option<Vec<_>>>()?;
                     let slow = self.b.create_block();
                     let c = if graph.lazy[id] {
-                        self.count_closure(block.scope, slow)?;
+                        self.count_closure(block.scope, ip, slow)?;
                         self.parts[id] = Some(held);
                         let none = self.b.ins().iconst(I64, 0);
                         self.b.def_var(self.real((block.scope, ip))?, none);
@@ -3054,9 +3116,14 @@ impl<'a, 'u> Emitter<'a, 'u> {
         match &block.end {
             End::Jump(to) => {
                 let (on, args) = self.pass(block.edges.first()?)?;
-                // A return from an inlined method or body.
-                if graph.blocks[*to].scope != block.scope {
-                    self.retire(block.scope)?;
+                // A return from an inlined method or body, or from
+                // several ([`Graph::thread`]).
+                let stays = graph.chain(graph.blocks[*to].scope);
+                for &s in graph.chain(block.scope).iter().rev() {
+                    if stays.contains(&s) {
+                        break;
+                    }
+                    self.retire(s)?;
                 }
                 self.b.ins().jump(on, &args);
                 self.settle()?;
@@ -3945,6 +4012,40 @@ impl<'a, 'u> Emitter<'a, 'u> {
             }
         };
         let slow = self.b.create_block();
+        // Every case is for false or true: each is one object. (Another
+        // of its lineage is the helper's.)
+        let booleans = self.u.booleans;
+        if s.ordinary
+            && s.mega == 0
+            && s.cases
+                .iter()
+                .all(|c| c.lineage != SMALL && c.path.is_none() && booleans.contains(&c.lineage))
+        {
+            for (k, c) in s.cases.iter().enumerate() {
+                let it = self.reg(if c.lineage == booleans[0] {
+                    REGS_FALSE
+                } else {
+                    REGS_TRUE
+                });
+                let same = self.b.ins().icmp(IntCC::Equal, key, it);
+                let (hit, miss) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(same, hit, &[], miss, &[]);
+                self.b.switch_to_block(hit);
+                self.b.seal_block(hit);
+                let header = self.b.ins().load(I64, f, key, o.header);
+                self.send.as_mut()?.case = k;
+                self.action(c.action, s, key, Some(header), d, next, slow)?;
+                self.b.switch_to_block(miss);
+                self.b.seal_block(miss);
+            }
+            self.b.ins().jump(slow, &[]);
+            self.b.switch_to_block(slow);
+            self.b.seal_block(slow);
+            self.b.set_cold_block(slow);
+            let framed = self.frame()?;
+            self.b.ins().jump(framed, &[]);
+            return Some(());
+        }
         let (object, small) = (self.b.create_block(), self.b.create_block());
         let tag = self.b.ins().band_imm_u(key, 1);
         self.b.ins().brif(tag, object, &[], small, &[]);
@@ -4945,8 +5046,12 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// frame has none, made or counted: as the interpreter counts them
     /// where it makes them. To `slow`, nothing done, if the clock does
     /// not allow two allocations.
-    fn count_closure(&mut self, scope: usize, slow: ir::Block) -> Option<()> {
+    ///
+    /// What the method's code says of the frame's activation is not asked
+    /// when it runs ([`Graph::turns`]).
+    fn count_closure(&mut self, scope: usize, ip: usize, slow: ir::Block) -> Option<()> {
         let (f, fl) = (Self::flags(), self.u.frame);
+        let turn = *self.turns.get(scope)?.as_ref()?.get(ip)?;
         let owed = self.b.use_var(self.owed);
         let allowance = self.reg(REGS_ALLOWANCE);
         let with = self.b.ins().iadd_imm_s(owed, 2);
@@ -4955,29 +5060,62 @@ impl<'a, 'u> Emitter<'a, 'u> {
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, allowance, with);
         self.guard(may, slow);
+        let var = *self.pends.get(scope)?;
+        if turn == Turn::Later {
+            let more = self.b.ins().iadd_imm_s(owed, 1);
+            self.b.def_var(self.owed, more);
+            return Some(());
+        }
+        let (one, two) = (self.b.ins().iconst(I64, 1), self.b.ins().iconst(I64, 2));
         let frame = self.b.use_var(self.home_frame);
+        // An inlined method's frame has one only once it is written; the
+        // first closure, where it is not, gives it one.
+        let done = (scope != 0 && turn == Turn::First).then(|| self.b.create_block());
         let have = if scope == 0 {
             self.b.ins().load(I64, f, frame, fl.activation)
         } else {
-            // An inlined method's frame has one only once it is written.
             let level = i32::try_from(self.graph.scopes.get(scope)?.level).ok()?;
+            let written = self.b.use_var(*self.written.get(scope)?);
+            if let Some(done) = done {
+                let (fresh, cold) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(written, cold, &[], fresh, &[]);
+                self.b.switch_to_block(fresh);
+                self.b.seal_block(fresh);
+                let more = self.b.ins().iadd_imm_s(owed, 2);
+                self.b.def_var(self.owed, more);
+                if !self.plain[scope] {
+                    self.b.def_var(var, one);
+                }
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(cold);
+                self.b.seal_block(cold);
+                self.b.set_cold_block(cold);
+            }
             let its = self
                 .b
                 .ins()
                 .load(I64, f, frame, level * fl.size + fl.activation);
-            let written = self.b.use_var(*self.written.get(scope)?);
             let none = self.b.ins().iconst(I64, 0);
             self.b.ins().select(written, its, none)
         };
-        let var = *self.pends.get(scope)?;
-        let pend = self.b.use_var(var);
+        let pend = if turn == Turn::First {
+            self.b.ins().iconst(I64, 0)
+        } else {
+            self.b.use_var(var)
+        };
         let either = self.b.ins().bor(have, pend);
-        let (one, two) = (self.b.ins().iconst(I64, 1), self.b.ins().iconst(I64, 2));
         let n = self.b.ins().select(either, one, two);
         let more = self.b.ins().iadd(owed, n);
         self.b.def_var(self.owed, more);
-        let pend = self.b.ins().select(have, pend, one);
-        self.b.def_var(var, pend);
+        if !self.plain[scope] {
+            let pend = self.b.ins().select(have, pend, one);
+            self.b.def_var(var, pend);
+        }
+        if let Some(done) = done {
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            self.b.seal_block(done);
+        }
         Some(())
     }
 
@@ -4988,11 +5126,24 @@ impl<'a, 'u> Emitter<'a, 'u> {
     /// an allocation in line, any call, leaving the code.
     fn tally(&mut self) {
         self.tally_clock();
-        if !self.virtual_closures {
+        if !self.virtual_closures || self.turns[0].is_none() {
             return;
         }
         let var = self.pends[0];
-        let pend = self.b.use_var(var);
+        let plain = self.plain[0];
+        let pend = if plain {
+            if self.place.and_then(|at| self.turn(0, at)) != Some(Turn::Later) {
+                return;
+            }
+            let frame = self.b.use_var(self.home_frame);
+            let its = self
+                .b
+                .ins()
+                .load(I64, Self::flags(), frame, self.u.frame.activation);
+            self.b.ins().icmp_imm_u(IntCC::Equal, its, 0)
+        } else {
+            self.b.use_var(var)
+        };
         let (make, done) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(pend, make, &[], done, &[]);
         self.b.switch_to_block(make);
@@ -5007,7 +5158,9 @@ impl<'a, 'u> Emitter<'a, 'u> {
         self.b
             .ins()
             .call_indirect(self.step_signature, helper, &[self.regs, frame, zero, zero]);
-        self.b.def_var(var, zero);
+        if !plain {
+            self.b.def_var(var, zero);
+        }
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         self.b.seal_block(done);
@@ -6032,6 +6185,7 @@ mod tests {
             make_closure: never_made,
             not_float: never_learn,
             speculate: false,
+            booleans: [0; 2],
             epoch: 0,
             sites: &[],
             object: ObjectLayout {
@@ -6378,6 +6532,90 @@ mod tests {
     }
 
     #[test]
+    fn the_code_says_whether_a_frame_has_made_a_closure() {
+        // Two closures one after the other; then a loop back to the
+        // second, or a branch over the first.
+        let closure = [op::PUSH_CLOSURE, 0, 1, 0, 171, op::POP];
+        let turns = |code: &[u8]| {
+            let u = unit(code, 0);
+            let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+            g.turns(&u, 0).expect("turns")
+        };
+        let mut code = [closure, closure].concat();
+        code.push(op::RETURN_SELF);
+        let straight = turns(&code);
+        assert_eq!((straight[0], straight[6]), (Turn::First, Turn::Later));
+        // In the second one's body: another frame, which has made none.
+        assert_eq!(straight[10], Turn::First);
+        assert_eq!(straight[12], Turn::Later);
+        // A closure made at every turn of a loop.
+        let mut code = closure.to_vec();
+        code.extend([op::BRANCH_BACK, 0, 0]);
+        let back = code.len() as u16;
+        let around = (1..=back).find_map(|offset| {
+            let [low, high] = offset.to_le_bytes();
+            (code[7], code[8]) = (low, high);
+            let u = unit(&code, 0);
+            match effect(&u, 6)?.2 {
+                Flow::Jump(0) => Some(turns(&code)),
+                _ => None,
+            }
+        });
+        let around = around.expect("a loop");
+        assert_eq!((around[0], around[6]), (Turn::Either, Turn::Later));
+        // The first is branched over: the second may be the first.
+        let mut code = vec![op::PUSH_TRUE, 32];
+        code.extend(closure);
+        code.extend(closure);
+        code.push(op::RETURN_SELF);
+        let over = (32..48).find_map(|branch| {
+            code[1] = branch;
+            let u = unit(&code, 0);
+            match effect(&u, 1)?.2 {
+                Flow::Branch(8) => Some(turns(&code)),
+                _ => None,
+            }
+        });
+        let over = over.expect("a branch");
+        assert_eq!((over[2], over[8]), (Turn::First, Turn::Either));
+        assert_eq!(over[14], Turn::Later);
+    }
+
+    #[test]
+    fn an_answer_of_false_goes_where_the_branch_on_it_goes() {
+        // foo (code 7) answers false; it is inlined in `local 0 foo`,
+        // which is branched on.
+        let foo = [op::RETURN_FALSE];
+        let inlines = [Inline {
+            code: 7,
+            args: 0,
+            bytes: &foo,
+            local_count: 0,
+            literal_count: 0,
+            sites: &[],
+        }];
+        let mut code = [120, 64, 32, op::RETURN_NIL, op::RETURN_NIL, op::RETURN_SELF];
+        let calls_foo = site(Action::Call { code: 7, locals: 0 });
+        let mut seen = [0; 2];
+        for branch in 32..64 {
+            code[2] = branch;
+            let mut u = unit(&code, 1);
+            u.sites = &calls_foo;
+            u.inlines = &inlines;
+            let Some((_, _, Flow::Branch(5))) = effect(&u, 2) else {
+                continue;
+            };
+            let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+            let body = &g.blocks[g.block_at(1, 0).expect("a block")];
+            let to = if branch < 48 { 3 } else { 5 };
+            assert!(matches!(body.end, End::Jump(t) if Some(t) == g.block_at(0, to)));
+            assert_eq!(body.edges[0].slots.len(), 1, "the boolean is gone");
+            seen[usize::from(branch >= 48)] += 1;
+        }
+        assert_eq!(seen, [1, 1], "a branch on true and one on false");
+    }
+
+    #[test]
     fn a_non_local_return_in_an_inlined_body_returns_from_the_frame() {
         let _one = one();
         let Some(mut jit) = Jit::new() else { return };
@@ -6541,11 +6779,21 @@ mod tests {
     /// the instruction and the depth.
     static LEFT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static MADE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// Which inlined frames it was told were written, and which to give
+    /// an activation.
+    static WRITTEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-    /// As the runtime's [`MakeClosure`]: notes the shape, and answers a
-    /// word that stands for the closure.
-    extern "C" fn making(_: *mut Regs, _: *mut u8, shape: u64, _: *const u64) -> u64 {
+    /// As the runtime's [`MakeClosure`]: notes the shape, gives the frame
+    /// an activation, and answers a word that stands for the closure.
+    extern "C" fn making(_: *mut Regs, frame: *mut u8, shape: u64, _: *const u64) -> u64 {
         MADE.store(shape, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: a frame of the test's, or above it with room.
+        unsafe {
+            frame
+                .offset(LAYOUT.activation as isize)
+                .cast::<u64>()
+                .write(8001);
+        }
         7001
     }
 
@@ -6570,6 +6818,7 @@ mod tests {
                 core::slice::from_raw_parts(frames as *const Pushed, (written >> 32) as usize);
             push_inlined(regs, &LAYOUT, chain, written & 0xffff_ffff, ip);
         }
+        WRITTEN.store(written & 0xffff_ffff, core::sync::atomic::Ordering::Relaxed);
         LEFT.store(
             ip << 8 | depths & 0xffff_ffff,
             core::sync::atomic::Ordering::Relaxed,
@@ -6584,6 +6833,15 @@ mod tests {
     /// first, and what [`LEFT`] then holds.
     #[allow(clippy::type_complexity)]
     fn inlined(callee: &[u8]) -> Option<(u64, [u64; 16], [u64; 24], u64, usize, u64)> {
+        inlined_with(callee, &[])
+    }
+
+    /// As [`inlined`], the callee's sends compiled from the sites given.
+    #[allow(clippy::type_complexity)]
+    fn inlined_with(
+        callee: &[u8],
+        sites: &[Site],
+    ) -> Option<(u64, [u64; 16], [u64; 24], u64, usize, u64)> {
         let _one = one();
         let mut jit = Jit::new()?;
         let code = [120, 64, op::RETURN_TOP];
@@ -6594,14 +6852,18 @@ mod tests {
             bytes: callee,
             local_count: 0,
             literal_count: 0,
-            sites: &[],
+            sites,
         }];
         let mut u = unit(&code, 1);
         u.sites = &call;
         u.inlines = &inlines;
         (u.trap, u.step) = (trapping, leaving);
         let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
-        assert_eq!(g.scopes.len(), 2, "the method is inlined");
+        assert_eq!(
+            g.scopes.len(),
+            2 + sites.len(),
+            "the method is inlined, and the bodies of the closures it calls"
+        );
         let c = jit.compile(&u).expect("compiles");
         let object = [5u64 << 40, 1, 777];
         let mut stack = [0u64; 16];
@@ -6615,6 +6877,7 @@ mod tests {
         regs.targets = targets.as_mut_ptr();
         regs.frames_limit = usize::MAX as *mut u8;
         regs.serial = &raw mut serial;
+        regs.allowance = 8;
         LEFT.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
         let status = (c.entry)(&mut regs, 0);
         let left = LEFT.load(core::sync::atomic::Ordering::Relaxed);
@@ -6812,6 +7075,28 @@ mod tests {
         assert_eq!((bar[0], bar[3], bar[5]), (stack[2], 4, 5));
         // And the stack: the receiver twice, then bar's operands.
         assert_eq!(stack[3..7], [stack[2], stack[2], 1 << 1, stack[2]]);
+    }
+
+    #[test]
+    fn an_inlined_method_that_leaves_after_a_closure_gets_its_activation() {
+        // foo sends `value` to a closure that answers 1, or not, and then
+        // leaves as in the test after this one.
+        let leaves = [162, op::PUSH_SELF, 176, op::RETURN_TOP];
+        let mut code = vec![op::PUSH_CLOSURE, 0, 2, 0, 162, op::RETURN_TOP, 64, op::POP];
+        code.extend(leaves);
+        let mut value = site(Action::Value);
+        value[0].ip = 6;
+        let told = || WRITTEN.load(core::sync::atomic::Ordering::Relaxed);
+        let Some((status, _, _, serial, _, left)) = inlined_with(&code, &value) else {
+            return;
+        };
+        assert_eq!((status, left), (0, 10 << 8 | 2));
+        assert_eq!(serial, 42, "foo's and the body's");
+        // The closure and foo's activation were counted and not made: the
+        // runtime makes the activation (bit 16, the first frame's).
+        assert_eq!(told(), 1 << 16);
+        inlined(&leaves);
+        assert_eq!(told(), 0);
     }
 
     #[test]

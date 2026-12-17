@@ -567,6 +567,17 @@ fn leaders(u: &Unit, depth: &[u16]) -> Option<(Vec<bool>, Vec<bool>)> {
     Some((leader, warm))
 }
 
+/// Whether a frame has made a closure where it is ([`Graph::turns`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// It has made none.
+    First,
+    /// It has made one.
+    Later,
+    /// It may have.
+    Either,
+}
+
 /// A send of the method compiled at which a method may be inlined.
 struct Candidate {
     /// The send's block.
@@ -663,6 +674,7 @@ impl Graph {
                 g.closures(u, &mut candidates);
             }
         }
+        g.thread();
         g.clean();
         g.live();
         g.kinds(u)?;
@@ -1339,6 +1351,63 @@ impl Graph {
         })
     }
 
+    /// Leads a jump that takes true or false to a branch on it straight
+    /// to where the branch goes, past the returns of the inlined methods
+    /// between: `a and: [b]` answers false and is then tested.
+    fn thread(&mut self) {
+        for p in 0..self.blocks.len() {
+            let block = &self.blocks[p];
+            let sends = block.nodes.clone().last().is_some_and(|id| {
+                matches!(
+                    self.nodes[id].op,
+                    Op::Send { .. } | Op::Small { .. } | Op::Made { .. }
+                )
+            });
+            if sends || !matches!(block.end, End::Jump(_)) {
+                continue;
+            }
+            let mut edge = block.edges[0].clone();
+            // Past blocks that do nothing.
+            for _ in 0..MAX_DEPTH {
+                let on = &self.blocks[edge.to];
+                if !on.nodes.is_empty() {
+                    break;
+                }
+                let value = |v: &Value| match *v {
+                    Value::Param(k) => edge.slots.get(k as usize).copied(),
+                    Value::Node(_) => None,
+                };
+                let way = match &on.end {
+                    End::Jump(_) => 0,
+                    End::Branch { on, state, .. } => {
+                        let is = match state.slots.last().and_then(value) {
+                            Some(Value::Node(id)) => match self.nodes[id as usize].op {
+                                Op::True => true,
+                                Op::False => false,
+                                _ => break,
+                            },
+                            _ => break,
+                        };
+                        usize::from(is != *on)
+                    }
+                    _ => break,
+                };
+                let Some(slots) = on.edges[way].slots.iter().map(value).collect() else {
+                    break;
+                };
+                let tested = matches!(on.end, End::Branch { .. });
+                edge = Edge {
+                    to: on.edges[way].to,
+                    slots,
+                };
+                if tested {
+                    self.blocks[p].end = End::Jump(edge.to);
+                    self.blocks[p].edges[0] = edge.clone();
+                }
+            }
+        }
+    }
+
     /// Finds, for each block, the slots the stack holds on entry: those
     /// every edge into it leaves as the block before found them. (Entered
     /// from outside, or after an instruction that happened on the frame,
@@ -1592,6 +1661,68 @@ impl Graph {
             }
         }
         Some(())
+    }
+
+    /// For each instruction of the code of `scope`, what the code alone
+    /// says of the closures its frame has made before it, whichever way
+    /// the frame came there ([`Turn`]). A frame's first closure gives it
+    /// its activation, which it keeps.
+    pub(crate) fn turns(&self, unit: &Unit, scope: usize) -> Option<Vec<Turn>> {
+        let callee = match self.scopes[self.scopes.get(scope)?.home].inline {
+            Some(k) => Some(unit.callee(k)?),
+            None => None,
+        };
+        let u = callee.as_ref().unwrap_or(unit);
+        let n = u.bytes.len();
+        // Each closure's instruction with its body, and each jump.
+        let (mut makers, mut jumps) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        while at < n {
+            let next = at + instruction_length(u.bytes[at]);
+            match effect(u, at)?.2 {
+                Flow::Jump(to) | Flow::Branch(to) => jumps.push((at, to)),
+                Flow::Closure { after, .. } => makers.push((at, next, after)),
+                Flow::Next | Flow::Leave => {}
+            }
+            at = next;
+        }
+        // The innermost body each instruction is in: the code of one
+        // frame.
+        let mut body = vec![0; n];
+        for &(_, from, to) in &makers {
+            body.get_mut(from..to)?.fill(from);
+        }
+        Some(
+            (0..n)
+                .map(|ip| {
+                    let own = |&&(from, _): &&(usize, usize)| body[from] == body[ip];
+                    let mut before = makers
+                        .iter()
+                        .map(|m| m.0)
+                        .filter(|&m| m < ip && body[m] == body[ip])
+                        .peekable();
+                    let none = before.peek().is_none();
+                    // One before it that no jump passes over has run.
+                    if before.any(|m| {
+                        !jumps
+                            .iter()
+                            .filter(own)
+                            .any(|&(from, to)| from < m && m < to)
+                    }) {
+                        return Turn::Later;
+                    }
+                    let again = jumps
+                        .iter()
+                        .filter(own)
+                        .any(|&(from, to)| to <= ip && ip <= from);
+                    if none && !again {
+                        Turn::First
+                    } else {
+                        Turn::Either
+                    }
+                })
+                .collect(),
+        )
     }
 
     /// Whether the edges lead from block `from` to block `to`.

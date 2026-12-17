@@ -2908,12 +2908,17 @@ impl Vm {
                 });
             }
         }
+        let booleans = [Role::False, Role::True].map(|role| {
+            let class = self.class_of(self.roles.get(role));
+            self.heap.class_lineage(class)
+        });
         let slot = self.jit_codes.len();
         let unit = crate::jit::Unit {
             sites: &[],
             index,
             inlines: &[],
             trap: jit_trap,
+            booleans,
             object: crate::object::raw::layout(),
             bytes: &[],
             local_count: header.local_count as usize,
@@ -3095,6 +3100,18 @@ impl Vm {
     /// `frame` is a frame compiled code wrote, on the stack of frames or
     /// just above it; `held` has the values the shape says.
     unsafe fn jit_make_closure(&mut self, frame: *mut u8, shape: u64, held: *const u64) -> u64 {
+        if shape == 0 && self.jit_window.is_some() {
+            // SAFETY: the caller's condition.
+            let f = unsafe { &mut *frame.cast::<Frame>() };
+            if let Some(a) = f.activation.get() {
+                return a.to_bits();
+            }
+            // SAFETY: the window is open.
+            if let Some(a) = unsafe { self.jit_make_activation(f) } {
+                f.activation = Some(a).into();
+                return a.to_bits();
+            }
+        }
         let open = self.jit_window.is_some();
         self.jit_take_window();
         let space = Space::Actor(self.current as u32);
@@ -3137,6 +3154,50 @@ impl Vm {
             self.jit_open_again(space);
         }
         made.to_bits()
+    }
+
+    /// The activation of `f`, which has none, counted on the clock
+    /// already: allocated where compiled code allocates, which goes on as
+    /// it was; `None` if there is no room.
+    ///
+    /// # Safety
+    ///
+    /// Compiled code has its window ([`Vm::jit_publish`]).
+    unsafe fn jit_make_activation(&mut self, f: &Frame) -> Option<Value> {
+        let o = crate::object::raw::layout();
+        let nil = self.nil().to_bits();
+        let r = &mut *self.jit_regs;
+        let words = o.activation_words;
+        let end = (r.alloc as usize).checked_add(8 * (2 + words))?;
+        if r.activation_header == 0 || end > r.alloc_limit as usize {
+            return None;
+        }
+        let at = r.alloc.cast::<u8>();
+        let key = (at as u64).wrapping_sub(i64::from(o.header) as u64);
+        let word = |offset: i32| (key as i64 + i64::from(offset)) as usize as *mut u64;
+        // SAFETY: the words from `at` to `end` are the window's, and free.
+        unsafe {
+            word(o.header).write(r.activation_header);
+            word(o.size).write(words as u64);
+            for k in 0..words {
+                let v = if k == o.activation_frame {
+                    f.serial << 1
+                } else if k == o.activation_method {
+                    f.method.to_bits()
+                } else if k == o.activation_receiver {
+                    f.receiver.to_bits()
+                } else if k == o.activation_closure {
+                    f.closure.get().map_or(nil, Value::to_bits)
+                } else {
+                    0
+                };
+                word(o.slots + 8 * k as i32).write(v);
+            }
+        }
+        r.alloc = end as *mut u64;
+        // An object more of those counted.
+        r.elided -= 1;
+        Some(Value::from_bits(key))
     }
 
     /// Gives compiled code its window again after the runtime allocated
