@@ -6582,6 +6582,59 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_passed_by_is_still_come_to_in_the_interpreter() {
+        // One way to B makes a closure in local 1 and tests local 0, the
+        // other puts 1 there and tests false: that jump goes past B, but
+        // the interpreter comes to B and the code may be entered there.
+        let code = |x: u8, y: u8| {
+            [
+                120,
+                x, // to 12 if false
+                120,
+                op::PUSH_CLOSURE,
+                1 << 4,
+                1,
+                0,
+                171,
+                129, // local 1 := a closure that holds local 0
+                120,
+                16 + 4, // to 15
+                op::RETURN_NIL,
+                162, // 12
+                129, // local 1 := 1
+                op::PUSH_FALSE,
+                y, // B, 15: to 17 if true
+                op::RETURN_SELF,
+                120, // 17
+                162,
+                176,
+                op::RETURN_TOP,
+            ]
+        };
+        let mut seen = 0;
+        for x in 32..64 {
+            for y in 32..64 {
+                let code = code(x, y);
+                let u = unit(&code, 2);
+                let (Some((_, _, Flow::Branch(12))), Some((_, _, Flow::Branch(17)))) =
+                    (effect(&u, 1), effect(&u, 15))
+                else {
+                    continue;
+                };
+                let g = Graph::build(&u, &depths(&u).expect("depths")).expect("a graph");
+                let b = g.block_at(0, 15).expect("B");
+                let other = g.block_at(0, 12).expect("a block");
+                assert!(matches!(g.blocks[other].end, End::Jump(t) if t != b));
+                assert!(g.entry(15));
+                assert_eq!(g.blocks[b].known[1], None, "a closure or 1");
+                assert_eq!(g.blocks[b].virt[1], None);
+                seen += 1;
+            }
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
     fn an_answer_of_false_goes_where_the_branch_on_it_goes() {
         // foo (code 7) answers false; it is inlined in `local 0 foo`,
         // which is branched on.

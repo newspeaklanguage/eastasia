@@ -420,6 +420,10 @@ pub struct Graph {
     /// For each node: how many allocations the rest of its run may
     /// count after it.
     pub ahead: Vec<u8>,
+    /// The ways between blocks of the method compiled that the code no
+    /// longer goes ([`Graph::thread`]), each from the block given. The
+    /// interpreter still does, and the code may then be entered.
+    passed: Vec<(usize, Edge)>,
 }
 
 /// The longest method inlined, in bytes of code.
@@ -654,6 +658,7 @@ impl Graph {
             inner,
             covered: Vec::new(),
             ahead: Vec::new(),
+            passed: Vec::new(),
         };
         let mut candidates = std::collections::VecDeque::new();
         for start in 0..n {
@@ -1353,7 +1358,10 @@ impl Graph {
 
     /// Leads a jump that takes true or false to a branch on it straight
     /// to where the branch goes, past the returns of the inlined methods
-    /// between: `a and: [b]` answers false and is then tested.
+    /// between: `a and: [b]` answers false and is then tested. The way
+    /// it had is kept ([`Graph::passed`]). (The ways of an inlined
+    /// method's blocks need not be: the interpreter comes back from such
+    /// a method after the send, which [`Graph::flows`] has.)
     fn thread(&mut self) {
         for p in 0..self.blocks.len() {
             let block = &self.blocks[p];
@@ -1367,6 +1375,8 @@ impl Graph {
                 continue;
             }
             let mut edge = block.edges[0].clone();
+            let had = edge.clone();
+            let mut past = false;
             // Past blocks that do nothing.
             for _ in 0..MAX_DEPTH {
                 let on = &self.blocks[edge.to];
@@ -1403,7 +1413,11 @@ impl Graph {
                 if tested {
                     self.blocks[p].end = End::Jump(edge.to);
                     self.blocks[p].edges[0] = edge.clone();
+                    past = true;
                 }
+            }
+            if past && self.blocks[p].scope == 0 {
+                self.passed.push((p, had));
             }
         }
     }
@@ -1444,9 +1458,14 @@ impl Graph {
     }
 
     /// The ways into a block: from which, what its slots are in the
-    /// other's terms, and the slot a closure was just made in.
+    /// other's terms, and the slot a closure was just made in. Those only
+    /// the interpreter goes are among them.
     fn flows(&self, unit: &Unit) -> Option<Vec<Way>> {
-        let mut flows: Vec<Way> = Vec::new();
+        let mut flows: Vec<Way> = self
+            .passed
+            .iter()
+            .map(|(p, e)| (*p, e.to, e.slots.clone(), None))
+            .collect();
         for (p, b) in self.blocks.iter().enumerate() {
             // A closure made from values is in the slot its edge gives.
             let made = b.nodes.clone().last().and_then(|id| {
