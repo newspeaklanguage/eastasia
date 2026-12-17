@@ -12,6 +12,8 @@
 #                                    its drafts repository (newspeak-ide-drafts); the checks below run in
 #                                    target/native-ide
 #   scripts/native-ide.sh build      build only
+#   scripts/native-ide.sh start      run (until quit) as run does, without building: the image and the VM the
+#                                    last build left (IMAGE=<file> runs another, a saved one, say)
 #   SKIP_VMS=1 (any mode)            use the VMs as they are, not built by cargo first (while another session's
 #                                    VM checks run on them)
 #   scripts/native-ide.sh check      build, run for a while, and report how far the IDE got: N1 passes when
@@ -96,6 +98,11 @@ probe() { # app, image, label, and a module more the app takes after NativeHost 
 [ "${1:-run}" = drafts ] && probe EastasiaDraftsProbeApp.ns drafts "the drafts repository (Drafts) in real git" Drafts.ns
 # A handler of last resort that fails is not re-entered (Actors MessageLoop unhandledException:from:; 2026-12-04).
 [ "${1:-run}" = lastresort ] && probe EastasiaFailingHandlerProbeApp.ns lastresort "a failing handler of last resort is entered once"
+if [ "${1:-run}" = start ]; then
+  IMAGE=${IMAGE:-$OUT/native-ide/base.eus}
+  [ -f "$IMAGE" ] || { echo "no image at $IMAGE: build first (scripts/native-ide.sh build)"; exit 1; }
+  cd "$CALLER" && exec "$EASTASIA/target/release/eastasia" --app "$IMAGE"
+fi
 if [ "${SKIP_VMS:-0}" = 1 ]; then
   echo "== the VMs: not built (SKIP_VMS=1), used as they are"
 else
