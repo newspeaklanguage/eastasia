@@ -2547,7 +2547,7 @@ fn call_expat(expat: u32, args: &[HostValue]) -> Result<HostValue, HostError> {
     let Some(mut handler) = IDLE.with_borrow_mut(Option::take) else {
         return Err(HostError::Raised("the VM is not running".into()));
     };
-    let result = handler(expat, args);
+    let result = crate::app::entered(|| handler(expat, args));
     IDLE.with_borrow_mut(|h| {
         if h.is_none() {
             *h = Some(handler);

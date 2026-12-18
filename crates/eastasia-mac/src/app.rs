@@ -136,6 +136,30 @@ fn apply(next: Next) -> bool {
     }
 }
 
+/// Runs `call`, which enters the VM while it is idle (a method Newspeak
+/// defined, called from the run loop): the VM is running meanwhile, so
+/// a timer or wake that fires during it (the method opened a menu, which
+/// AppKit tracks in a run loop of its own) waits for it to return, as
+/// one does that fires while the VM is resumed.
+pub(crate) fn entered<R>(call: impl FnOnce() -> R) -> R {
+    let Some(resume) = RESUME.with_borrow_mut(Option::take) else {
+        // Within a resume already, or with no application running.
+        return call();
+    };
+    let result = call();
+    RESUME.with_borrow_mut(|r| {
+        if r.is_none() {
+            *r = Some(resume);
+        }
+    });
+    if QUITTING.get() {
+        apply(Next::Stop);
+    } else if DEFERRED.replace(false) {
+        wake();
+    }
+    result
+}
+
 /// Resumes the VM, unless it is running: then once it returns.
 fn resume_vm() {
     let Some(mut resume) = RESUME.with_borrow_mut(Option::take) else {
