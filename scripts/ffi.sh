@@ -12,6 +12,8 @@
 # replayed headless on both VMs. Its last check is the live host's run
 # loop (EASTASIA_FFI_DESIGN section 11.1): a timer fires while AppKit tracks
 # a menu; if it does not, the application hangs and is killed after 60 s.
+# Then EastasiaMenuFromEventProbeApp.ns: a method the run loop called
+# opens a menu, and a timer due meanwhile waits for it to return.
 # Then the live host's lifecycle (EastasiaQuitProbeApp.ns) and save and
 # restore (EastasiaRestoreProbeApp.ns). Then newspeak/EurasiaJavaScriptAlienProbeApp.ns on Eurasia's web host
 # under Node: JavaScript Aliens must behave as they always did.
@@ -82,6 +84,15 @@ for f in window-replay-eastasia window-replay-eurasia; do
   grep -q 'matched the log' "$OUT/$f.txt"
   grep '^ok: \|^FAILED: \|^done' "$OUT/$f.txt" | cmp -s - "$OUT/window-recorded.txt" || { echo "$f printed differently"; exit 1; }
 done
+echo "== a menu opened by a method the run loop called, and a timer due meanwhile (section 11.1)"
+(cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
+  "$NEWSPEAK/EastasiaMenuFromEventProbeApp.ns" $MODULES "$OUT/menu-genesis.eus" > "$OUT/menu-package.log")
+(cd "$OUT" && "$EU" menu-genesis.eus menu-base.eus)
+EASTASIA_JIT=0 within 30 "$EA" --app "$OUT/menu-base.eus" > "$OUT/menu.txt" 2>&1 || true
+EASTASIA_JIT=1 EASTASIA_JIT_WAIT=1 within 30 "$EA" --app "$OUT/menu-base.eus" > "$OUT/menu-compiled.txt" 2>&1 || true
+cat "$OUT/menu.txt"
+tail -1 "$OUT/menu.txt" | grep -qx done || { echo "the menu probe failed"; exit 1; }
+tail -1 "$OUT/menu-compiled.txt" | grep -qx done || { cat "$OUT/menu-compiled.txt"; echo "the menu probe failed compiled"; exit 1; }
 echo "== the live host's lifecycle: the host's menu, and command-Q (section 11.3)"
 (cd "$EURASIA" && "$PACKAGER" --entry-in-kernel "$NEWSPEAK/platform/Eurasia/InternalKernel.ns" kernel/natives.tsv \
   "$NEWSPEAK/EastasiaQuitProbeApp.ns" $MODULES "$OUT/quit-genesis.eus" > "$OUT/quit-package.log")
@@ -116,4 +127,4 @@ echo "== the JavaScript side: Eurasia's web host under Node"
 node "$EURASIA/web/run-node.mjs" "$EURASIA/target/wasm32-unknown-unknown/release/eurasia_web.wasm" "$OUT/js-base.eus" > "$OUT/js.txt" 2>&1 || true
 cat "$OUT/js.txt"
 tail -1 "$OUT/js.txt" | grep -qx done || { echo "the JavaScript probe failed"; exit 1; }
-echo "The FFI, steps 1 to 5, and the live host's run loop: every check ok on Eastasia, interpreted and compiled; the window, with text input, a menu and a pasteboard, works as an application, its timers run while AppKit tracks a menu, and calls from other threads reach it; command-Q ends a run cleanly; a running application saves and comes back; the recordings replay on Eastasia and on Eurasia; JavaScript Aliens behave as before."
+echo "The FFI, steps 1 to 5, and the live host's run loop: every check ok on Eastasia, interpreted and compiled; the window, with text input, a menu and a pasteboard, works as an application, its timers run while AppKit tracks a menu, and wait while a method the run loop called is in the VM, and calls from other threads reach it; command-Q ends a run cleanly; a running application saves and comes back; the recordings replay on Eastasia and on Eurasia; JavaScript Aliens behave as before."
